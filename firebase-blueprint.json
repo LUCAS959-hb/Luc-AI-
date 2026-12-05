@@ -1,0 +1,304 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Perfil privado e preferências de cada utilizador autenticado do LUC AI.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID único do utilizador Firebase Auth."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 320,
+          "description": "Endereço de email do utilizador."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Nome de apresentação do utilizador."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["pt", "en", "es", "fr"],
+          "minLength": 2,
+          "maxLength": 10,
+          "description": "Idioma preferido para interface e respostas."
+        },
+        "lastActiveConversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "ID da última conversa ativa para recuperação ao reabrir."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data de criação do perfil."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data da última atualização."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "preferredLanguage",
+        "lastActiveConversationId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Conversa individual entre o utilizador e o assistente LUC AI.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID único da conversa."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do proprietário da conversa."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Título visível da conversa."
+        },
+        "categoryId": {
+          "type": "string",
+          "enum": [
+            "general",
+            "math",
+            "physics",
+            "chemistry",
+            "programming",
+            "writing",
+            "business",
+            "ebooks",
+            "studies"
+          ],
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Área temática da conversa."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Número total de mensagens na conversa."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Indica se a conversa está fixada no topo."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Indica se a conversa está arquivada."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data de criação da conversa."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data da última mensagem ou edição."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "title",
+        "categoryId",
+        "messageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Mensagem individual pertencente a uma conversa.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID único da mensagem."
+        },
+        "conversationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID da conversa pai."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do utilizador proprietário."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "minLength": 4,
+          "maxLength": 10,
+          "description": "Autor da mensagem (utilizador ou modelo Gemini)."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000,
+          "description": "Conteúdo textual da mensagem."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data de envio da mensagem."
+        }
+      },
+      "required": [
+        "id",
+        "conversationId",
+        "userId",
+        "role",
+        "content",
+        "createdAt"
+      ]
+    },
+    "GeneratedImage": {
+      "title": "GeneratedImage",
+      "description": "Referência persistida de imagens geradas por IA associadas ao utilizador.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID único do lote de geração de imagens."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do utilizador proprietário."
+        },
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "ID da conversa associada, quando gerada num chat."
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Descrição textual enviada pelo utilizador."
+        },
+        "style": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Estilo artístico selecionado."
+        },
+        "aspectRatio": {
+          "type": "string",
+          "enum": ["1:1", "9:16", "16:9"],
+          "minLength": 3,
+          "maxLength": 10,
+          "description": "Proporção da imagem."
+        },
+        "resolution": {
+          "type": "string",
+          "enum": ["standard", "1K", "2K", "4K"],
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Resolução configurada."
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Serviço de geração utilizado (gemini, dall-e-3, stable-diffusion)."
+        },
+        "modelUsed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Identificador do modelo de IA utilizado."
+        },
+        "hasReferenceImage": {
+          "type": "boolean",
+          "description": "Indica se foi usada fotografia de referência."
+        },
+        "imageUrls": {
+          "type": "array",
+          "description": "Lista de URLs reais das imagens geradas (1 a 4)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data de criação do registo."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "prompt",
+        "style",
+        "aspectRatio",
+        "modelUsed",
+        "imageUrls",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/User"
+      },
+      "description": "Perfil privado e preferências de cada utilizador."
+    },
+    "/conversations/{conversationId}": {
+      "schema": {
+        "$ref": "#/entities/Conversation"
+      },
+      "description": "Lista de conversas privadas de cada utilizador."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/Message"
+      },
+      "description": "Mensagens pertencentes a uma conversa específica."
+    },
+    "/generatedImages/{imageBatchId}": {
+      "schema": {
+        "$ref": "#/entities/GeneratedImage"
+      },
+      "description": "Referências e URLs reais de imagens geradas por IA associadas a cada utilizador."
+    }
+  }
+}

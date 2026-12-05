@@ -1,0 +1,8 @@
+{
+  "name": "LUC AI",
+  "description": "Assistente inteligente LUC AI criado por Lucas Lunguenda com Google Gemini, conversas organizadas por área e histórico seguro na nuvem.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

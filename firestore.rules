@@ -1,0 +1,340 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'preferredLanguage',
+          'lastActiveConversationId',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'preferredLanguage',
+          'lastActiveConversationId',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string &&
+        data.uid.size() >= 1 &&
+        data.uid.size() <= 128 &&
+        data.uid == request.auth.uid &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 320 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 100 &&
+        data.preferredLanguage is string &&
+        data.preferredLanguage.size() >= 2 &&
+        data.preferredLanguage.size() <= 10 &&
+        data.preferredLanguage in ['pt', 'en', 'es', 'fr'] &&
+        data.lastActiveConversationId is string &&
+        data.lastActiveConversationId.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'title',
+          'categoryId',
+          'messageCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'title',
+          'categoryId',
+          'messageCount',
+          'pinned',
+          'archived',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.userId is string &&
+        data.userId.size() >= 1 &&
+        data.userId.size() <= 128 &&
+        data.userId == request.auth.uid &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 120 &&
+        data.categoryId is string &&
+        data.categoryId.size() >= 1 &&
+        data.categoryId.size() <= 40 &&
+        data.categoryId in [
+          'general',
+          'math',
+          'physics',
+          'chemistry',
+          'programming',
+          'writing',
+          'business',
+          'ebooks',
+          'studies'
+        ] &&
+        data.messageCount is int &&
+        data.messageCount >= 0 &&
+        data.messageCount <= 10000 &&
+        (!('pinned' in data) || data.pinned is bool) &&
+        (!('archived' in data) || data.archived is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll([
+          'id',
+          'conversationId',
+          'userId',
+          'role',
+          'content',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'conversationId',
+          'userId',
+          'role',
+          'content',
+          'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.conversationId) &&
+        data.userId is string &&
+        data.userId.size() >= 1 &&
+        data.userId.size() <= 128 &&
+        data.userId == request.auth.uid &&
+        data.role is string &&
+        data.role.size() >= 4 &&
+        data.role.size() <= 10 &&
+        data.role in ['user', 'model'] &&
+        data.content is string &&
+        data.content.size() >= 1 &&
+        data.content.size() <= 32000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidGeneratedImage(data) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'prompt',
+          'style',
+          'aspectRatio',
+          'modelUsed',
+          'imageUrls',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'conversationId',
+          'prompt',
+          'style',
+          'aspectRatio',
+          'resolution',
+          'provider',
+          'modelUsed',
+          'hasReferenceImage',
+          'imageUrls',
+          'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.userId is string &&
+        data.userId.size() >= 1 &&
+        data.userId.size() <= 128 &&
+        data.userId == request.auth.uid &&
+        (!('conversationId' in data) || (data.conversationId is string && data.conversationId.size() <= 128)) &&
+        data.prompt is string &&
+        data.prompt.size() >= 1 &&
+        data.prompt.size() <= 1000 &&
+        data.style is string &&
+        data.style.size() >= 1 &&
+        data.style.size() <= 40 &&
+        data.aspectRatio is string &&
+        data.aspectRatio.size() >= 3 &&
+        data.aspectRatio.size() <= 10 &&
+        data.aspectRatio in ['1:1', '9:16', '16:9'] &&
+        (!('resolution' in data) || (data.resolution is string && data.resolution.size() >= 2 && data.resolution.size() <= 16 && data.resolution in ['standard', '1K', '2K', '4K'])) &&
+        (!('provider' in data) || (data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 40)) &&
+        data.modelUsed is string &&
+        data.modelUsed.size() >= 1 &&
+        data.modelUsed.size() <= 80 &&
+        (!('hasReferenceImage' in data) || data.hasReferenceImage is bool) &&
+        data.imageUrls is list &&
+        data.imageUrls.size() >= 1 &&
+        data.imageUrls.size() <= 4 &&
+        data.imageUrls[0] is string &&
+        data.imageUrls[0].size() >= 1 &&
+        data.imageUrls[0].size() <= 1024 &&
+        data.createdAt is timestamp;
+    }
+
+    function isConversationOwner(conversationId) {
+      return exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+        get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+    }
+
+    function isConversationOwnerAfter(conversationId) {
+      return existsAfter(/databases/$(database)/documents/conversations/$(conversationId)) &&
+        getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) &&
+        isEmailVerified() &&
+        isValidId(userId) &&
+        isValidUser(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isEmailVerified() &&
+        isValidId(userId) &&
+        isValidUser(incoming()) &&
+        resource != null &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['preferredLanguage', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastActiveConversationId', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredLanguage', 'updatedAt'])
+        );
+      allow delete: if isOwner(userId) && isEmailVerified() && isValidId(userId);
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn() &&
+        isValidId(conversationId) &&
+        (resource == null || existing().userId == request.auth.uid);
+      allow list: if isSignedIn() &&
+        resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() &&
+        isEmailVerified() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        incoming().id == conversationId &&
+        incoming().userId == request.auth.uid &&
+        incoming().messageCount <= 1 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isEmailVerified() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        resource != null &&
+        existing().userId == request.auth.uid &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['messageCount', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'messageCount', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['archived', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'archived', 'updatedAt'])
+        );
+      allow delete: if isSignedIn() &&
+        isEmailVerified() &&
+        isValidId(conversationId) &&
+        existing().userId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          (resource == null || existing().userId == request.auth.uid) &&
+          isConversationOwner(conversationId);
+        allow list: if isSignedIn() &&
+          resource.data.userId == request.auth.uid;
+        allow create: if isSignedIn() &&
+          isEmailVerified() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming()) &&
+          incoming().id == messageId &&
+          incoming().conversationId == conversationId &&
+          incoming().userId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          (isConversationOwner(conversationId) || isConversationOwnerAfter(conversationId));
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+          isEmailVerified() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          resource != null &&
+          existing().userId == request.auth.uid &&
+          isConversationOwner(conversationId);
+      }
+    }
+
+    match /generatedImages/{imageBatchId} {
+      allow get: if isSignedIn() &&
+        isValidId(imageBatchId) &&
+        (resource == null || existing().userId == request.auth.uid);
+      allow list: if isSignedIn() &&
+        resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() &&
+        isEmailVerified() &&
+        isValidId(imageBatchId) &&
+        isValidGeneratedImage(incoming()) &&
+        incoming().id == imageBatchId &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() &&
+        isEmailVerified() &&
+        isValidId(imageBatchId) &&
+        existing().userId == request.auth.uid;
+    }
+  }
+}
