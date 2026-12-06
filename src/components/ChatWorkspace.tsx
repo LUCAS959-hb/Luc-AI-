@@ -118,6 +118,7 @@ import {
   type GeneratedAiVideoRecord,
   type GeneratedVisual,
   type HealthStatus,
+  type OpenAiImageAccountStatus,
   type PdfDocumentData,
   type PdfDocumentType,
   type PdfMessageMeta,
@@ -128,6 +129,9 @@ import {
   type StudyRoadmap,
   type StudySubtopic,
   type UserProfile,
+  type VideoJobInfo,
+  type VideoJobStatus,
+  type VideoProviderCapabilities,
 } from '../types/luc';
 import {
   AiImageStudioPanel,
@@ -495,6 +499,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   const [aiRefImage, setAiRefImage] = useState<ReferenceImageDraft | null>(null);
   const [aiRightsConfirmed, setAiRightsConfirmed] = useState(false);
   const [aiImageUsage, setAiImageUsage] = useState<AiImageUsageQuota | null>(null);
+  const [openAiImageStatus, setOpenAiImageStatus] = useState<OpenAiImageAccountStatus | null>(null);
   const [generatingAiImages, setGeneratingAiImages] = useState(false);
   const [aiImageElapsedSec, setAiImageElapsedSec] = useState(0);
   const [cloudImageRecords, setCloudImageRecords] = useState<FirestoreGeneratedImageRecord[]>([]);
@@ -506,11 +511,25 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   const [aiVideoRefImage, setAiVideoRefImage] = useState<ReferenceImageDraft | null>(null);
   const [aiVideoRightsConfirmed, setAiVideoRightsConfirmed] = useState(false);
   const [aiVideoUsage, setAiVideoUsage] = useState<AiVideoUsageQuota | null>(null);
+  const [videoProviders, setVideoProviders] = useState<VideoProviderCapabilities[]>([]);
   const [generatingAiVideo, setGeneratingAiVideo] = useState(false);
-  const [aiVideoProgress, setAiVideoProgress] = useState(0);
+  const [aiVideoJobStatus, setAiVideoJobStatus] = useState<VideoJobStatus | null>(null);
+  const [aiVideoProgress, setAiVideoProgress] = useState<number | null>(null);
   const [aiVideoStage, setAiVideoStage] = useState('');
+  const [aiVideoCanCancel, setAiVideoCanCancel] = useState(true);
   const [aiVideoElapsedSec, setAiVideoElapsedSec] = useState(0);
+  const [aiVideoFailedJob, setAiVideoFailedJob] = useState<{
+    jobId: string;
+    message: string;
+    canRetry: boolean;
+    conversationId?: string | null;
+  } | null>(null);
   const activeVideoJobIdRef = useRef<string | null>(null);
+  const activeVideoConvIdRef = useRef<string | null>(null);
+  const videoPollControllerRef = useRef<AbortController | null>(null);
+  const completedVideoSavedSetRef = useRef<Set<string>>(new Set());
+  const activeImageIdempRef = useRef<{ signature: string; key: string } | null>(null);
+  const activeVideoIdempRef = useRef<{ signature: string; key: string } | null>(null);
 
   const [generatingVisual, setGeneratingVisual] = useState(false);
   const [generatingPdf, setGeneratingPdf] = useState(false);
@@ -653,6 +672,12 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     const handleViewportChange = () => {
       const keyboardLikelyOpen = window.innerHeight - vv.height > 70;
       setViewportHeight(keyboardLikelyOpen ? Math.round(vv.height) : null);
+      if (keyboardLikelyOpen && isNearBottomRef.current) {
+        window.requestAnimationFrame(() => {
+          const el = scrollContainerRef.current;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      }
     };
     vv.addEventListener('resize', handleViewportChange);
     vv.addEventListener('scroll', handleViewportChange);
@@ -940,11 +965,13 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         const data = (await res.json()) as {
           usage?: AiImageUsageQuota;
           availableProviders?: string[];
+          openAi?: OpenAiImageAccountStatus;
         };
         return data;
       })
       .then((data) => {
         if (!cancelled && data?.usage) setAiImageUsage(data.usage);
+        if (!cancelled && data?.openAi) setOpenAiImageStatus(data.openAi);
         if (!cancelled && Array.isArray(data?.availableProviders) && data.availableProviders.length > 0) {
           setAvailableImageProviders(data.availableProviders);
         }
@@ -970,11 +997,15 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       )
       .then(async (res) => {
         if (!res.ok) return null;
-        const data = (await res.json()) as { usage?: AiVideoUsageQuota };
-        return data.usage ?? null;
+        const data = (await res.json()) as {
+          usage?: AiVideoUsageQuota;
+          providers?: VideoProviderCapabilities[];
+        };
+        return data;
       })
-      .then((usage) => {
-        if (!cancelled && usage) setAiVideoUsage(usage);
+      .then((data) => {
+        if (!cancelled && data?.usage) setAiVideoUsage(data.usage);
+        if (!cancelled && Array.isArray(data?.providers)) setVideoProviders(data.providers);
       })
       .catch(() => {})
       .finally(() => {
@@ -1008,6 +1039,15 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     }, 500);
     return () => window.clearInterval(timer);
   }, [generatingAiVideo]);
+
+  useEffect(() => {
+    return () => {
+      if (videoPollControllerRef.current) {
+        videoPollControllerRef.current.abort();
+        videoPollControllerRef.current = null;
+      }
+    };
+  }, []);
 
   // Lazy-load Firestore generated-images listener only when Gallery or Library is opened
   useEffect(() => {
@@ -1306,11 +1346,10 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
-    activeVideoJobIdRef.current = null;
+    // Keep background video polling alive when switching conversations
     inFlightRef.current = false;
     setIsGenerating(false);
     setGeneratingAiImages(false);
-    setGeneratingAiVideo(false);
     setGeneratingVisual(false);
     setIllustratingMessageId(null);
     setStreamingContent('');
@@ -1318,10 +1357,39 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     setPendingUserMessageId(null);
   }, []);
 
+  const handleCancelAiVideo = useCallback(async () => {
+    const activeJobId = activeVideoJobIdRef.current;
+    activeVideoJobIdRef.current = null;
+    activeVideoConvIdRef.current = null;
+    if (videoPollControllerRef.current) {
+      videoPollControllerRef.current.abort();
+      videoPollControllerRef.current = null;
+    }
+    setGeneratingAiVideo(false);
+    setAiVideoJobStatus('cancelled');
+    setAiVideoStage('Cancelado');
+    setAiVideoCanCancel(false);
+
+    if (activeJobId) {
+      try {
+        const token = await getWarmIdToken();
+        await fetch(`/api/ai-videos/${encodeURIComponent(activeJobId)}/cancel`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ preferredLanguage }),
+        });
+      } catch {
+        // Ignore network errors on cancel
+      }
+    }
+  }, [preferredLanguage]);
+
   const handleStopGeneration = () => {
     const partial = partialStreamRef.current;
     const activeJobId = activeVideoJobIdRef.current;
-    activeVideoJobIdRef.current = null;
     userAbortedRef.current = true;
     partialStreamRef.current = null;
     requestEpochRef.current += 1;
@@ -1332,14 +1400,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     }
 
     if (activeJobId) {
-      void getWarmIdToken()
-        .then((token) =>
-          fetch(`/api/ai-videos/${encodeURIComponent(activeJobId)}/cancel`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}` },
-          })
-        )
-        .catch(() => {});
+      void handleCancelAiVideo();
     }
 
     inFlightRef.current = false;
@@ -1792,6 +1853,15 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         setDraftConversationId(createNewConversationId());
       }
 
+      const imgSig = `${targetConversationId}|${boundedPrompt}|${detailsToUse}|${styleToUse}|${aspectToUse}|${resolutionToUse}|${providerToUse}|${countToUse}|${Boolean(activeRef)}`;
+      const imageIdempotencyKey =
+        activeImageIdempRef.current?.signature === imgSig
+          ? activeImageIdempRef.current.key
+          : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `img_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      activeImageIdempRef.current = { signature: imgSig, key: imageIdempotencyKey };
+
       const idToken = await getWarmIdToken();
       const response = await fetch('/api/ai-images', {
         method: 'POST',
@@ -1803,6 +1873,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         body: JSON.stringify({
           prompt: boundedPrompt,
           promptDetails: detailsToUse || undefined,
+          conversationId: targetConversationId,
+          idempotencyKey: imageIdempotencyKey,
           style: styleToUse,
           aspectRatio: aspectToUse,
           resolution: resolutionToUse,
@@ -1976,12 +2048,372 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       );
     } finally {
       window.clearTimeout(timeoutId);
+      activeImageIdempRef.current = null;
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
       inFlightRef.current = false;
       setIsGenerating(false);
       setGeneratingAiImages(false);
+    }
+  };
+
+  const pollVideoJobUntilTerminal = useCallback(
+    async (
+      jobId: string,
+      targetConversationId: string | null,
+      options?: {
+        initialStatus?: VideoJobStatus;
+        initialStage?: string;
+        initialProgress?: number | null;
+        initialCanCancel?: boolean;
+        userSavePromise?: Promise<string | null>;
+        skipUserSave?: boolean;
+        userMsgId?: string | null;
+        userDisplayContent?: string;
+        currentCount?: number;
+        categoryId?: CategoryId;
+      }
+    ) => {
+      if (videoPollControllerRef.current) {
+        videoPollControllerRef.current.abort();
+      }
+      const pollController = new AbortController();
+      videoPollControllerRef.current = pollController;
+      activeVideoJobIdRef.current = jobId;
+      activeVideoConvIdRef.current = targetConversationId;
+
+      setGeneratingAiVideo(true);
+      setAiVideoFailedJob(null);
+      setAiVideoJobStatus(options?.initialStatus ?? 'queued');
+      setAiVideoProgress(options?.initialProgress ?? null);
+      setAiVideoStage(options?.initialStage || 'Na fila');
+      setAiVideoCanCancel(options?.initialCanCancel ?? true);
+
+      try {
+        let finalJob: VideoJobInfo | null = null;
+        const pollDeadline = Date.now() + 9 * 60 * 1000;
+
+        while (true) {
+          if (pollController.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (Date.now() > pollDeadline) {
+            throw new Error(
+              'A geração do vídeo excedeu o tempo máximo de espera. Podes tentar retomar ou repetir o pedido.'
+            );
+          }
+
+          await new Promise<void>((resolve, reject) => {
+            const timer = window.setTimeout(resolve, 2500);
+            pollController.signal.addEventListener(
+              'abort',
+              () => {
+                window.clearTimeout(timer);
+                reject(new DOMException('Aborted', 'AbortError'));
+              },
+              { once: true }
+            );
+          });
+
+          const freshToken = await getWarmIdToken();
+          const statusRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}`, {
+            signal: pollController.signal,
+            headers: { Authorization: `Bearer ${freshToken}` },
+          });
+          const statusPayload = (await statusRes.json()) as VideoJobInfo & {
+            stage?: string;
+            usage?: AiVideoUsageQuota;
+            error?: string;
+          };
+
+          if (statusPayload.usage) {
+            setAiVideoUsage(statusPayload.usage);
+          }
+
+          if (!statusRes.ok) {
+            throw new Error(
+              statusPayload.error || 'Erro ao acompanhar o progresso do vídeo.'
+            );
+          }
+
+          const nextStatus = statusPayload.status;
+          setAiVideoJobStatus(nextStatus);
+          setAiVideoProgress(
+            typeof statusPayload.progress === 'number' ? statusPayload.progress : null
+          );
+          setAiVideoStage(statusPayload.stageLabel || statusPayload.stage || '');
+          setAiVideoCanCancel(Boolean(statusPayload.canCancel));
+
+          if (nextStatus === 'completed') {
+            finalJob = statusPayload;
+            break;
+          }
+          if (nextStatus === 'failed') {
+            const errMsg =
+              statusPayload.error ||
+              'O serviço real de geração de vídeo não conseguiu concluir este pedido.';
+            setAiVideoFailedJob({
+              jobId,
+              message: errMsg,
+              canRetry: Boolean(statusPayload.canRetry),
+              conversationId: statusPayload.conversationId ?? targetConversationId,
+            });
+            throw new Error(errMsg);
+          }
+          if (nextStatus === 'cancelled') {
+            throw new DOMException('Cancelled', 'AbortError');
+          }
+        }
+
+        if (!finalJob) return;
+
+        setAiVideoJobStatus('saving');
+        setAiVideoStage('A guardar');
+        setAiVideoCanCancel(false);
+
+        const contentToken = await getWarmIdToken();
+        const contentRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}/content`, {
+          signal: pollController.signal,
+          headers: { Authorization: `Bearer ${contentToken}` },
+        });
+        if (!contentRes.ok) {
+          throw new Error(
+            'O vídeo foi concluído no servidor, mas não foi possível descarregar o ficheiro MP4.'
+          );
+        }
+        const videoBlob = await contentRes.blob();
+        if (!videoBlob || videoBlob.size === 0) {
+          throw new Error('O ficheiro MP4 descarregado está vazio.');
+        }
+
+        const createdAt = finalJob.createdAt || Date.now();
+        const record: GeneratedAiVideoRecord = {
+          videoId: jobId,
+          userId: user.uid,
+          conversationId: targetConversationId ?? undefined,
+          prompt: finalJob.prompt,
+          aspectRatio: finalJob.aspectRatio,
+          duration: finalJob.duration,
+          resolution: finalJob.resolution,
+          modelUsed: finalJob.modelUsed || 'gemini-omni-1.2-flash',
+          mimeType: videoBlob.type || finalJob.mimeType || 'video/mp4',
+          sizeBytes: videoBlob.size,
+          hasReferenceImage: Boolean(finalJob.hasReferenceImage),
+          storagePath: finalJob.storagePath ?? undefined,
+          downloadUrl: finalJob.downloadUrl ?? undefined,
+          createdAt,
+          videoBlob,
+        };
+
+        await saveAiVideo(record);
+        setAiVideoJobStatus('completed');
+        setAiVideoStage('Concluído');
+        setAiVideoProgress(100);
+
+        if (targetConversationId && !completedVideoSavedSetRef.current.has(jobId)) {
+          completedVideoSavedSetRef.current.add(jobId);
+          const modelMsgId = createNewMessageId();
+          const meta: AiVideoMessageMeta = {
+            videoId: record.videoId,
+            prompt: record.prompt,
+            aspectRatio: record.aspectRatio,
+            duration: record.duration,
+            resolution: record.resolution,
+            modelUsed: record.modelUsed,
+            hasReferenceImage: record.hasReferenceImage,
+            mimeType: record.mimeType,
+            storagePath: record.storagePath,
+            downloadUrl: record.downloadUrl,
+            createdAt: record.createdAt,
+          };
+          const formattedMessage = serializeAiVideoMessage(meta);
+
+          const stillOnSameConv = activeConversationIdRef.current === targetConversationId;
+          if (stillOnSameConv) {
+            const latestExistingMs = messagesRef.current.reduce(
+              (max, m) =>
+                Math.max(
+                  max,
+                  getTimestampMillis(m.createdAt, extractEmbeddedTimestampMsFromId(m.id))
+                ),
+              0
+            );
+            const safeTurnBaseMs = Math.max(Date.now(), latestExistingMs + 1);
+            const optimisticItems: ChatMessage[] = [];
+            if (
+              !options?.skipUserSave &&
+              options?.userMsgId &&
+              options?.userDisplayContent
+            ) {
+              optimisticItems.push({
+                id: options.userMsgId,
+                conversationId: targetConversationId,
+                userId: user.uid,
+                role: 'user',
+                content: options.userDisplayContent.slice(
+                  0,
+                  BLUEPRINT_LIMITS.MESSAGE_CONTENT_MAX
+                ),
+                createdAt: makeTimestampFromMillis(safeTurnBaseMs),
+              });
+            }
+            optimisticItems.push({
+              id: modelMsgId,
+              conversationId: targetConversationId,
+              userId: user.uid,
+              role: 'model',
+              content: formattedMessage,
+              createdAt: makeTimestampFromMillis(safeTurnBaseMs + 1),
+            });
+            setOptimisticMessages((prev) => [...prev, ...optimisticItems]);
+            setPendingUserMessage(null);
+            setPendingUserMessageId(null);
+          }
+
+          await (options?.userSavePromise ?? Promise.resolve(null)).catch(() => null);
+          await saveMessageToConversation({
+            uid: user.uid,
+            conversationId: targetConversationId,
+            conversationExists: true,
+            categoryId: options?.categoryId ?? activeCategoryId,
+            role: 'model',
+            content: formattedMessage,
+            currentMessageCount: options?.skipUserSave
+              ? (options.currentCount ?? 0)
+              : (options?.currentCount ?? 0) + 1,
+            saveToCloud: settingsRef.current.privacy.saveCloudHistory,
+            messageId: modelMsgId,
+          }).catch(() => {});
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Erro ao gerar vídeo com IA. Tenta novamente em instantes.';
+        setAiVideoJobStatus('failed');
+        setAiVideoStage('Falhou');
+        setAiVideoCanCancel(false);
+        setAiVideoFailedJob((prev) =>
+          prev && prev.jobId === jobId
+            ? prev
+            : {
+                jobId,
+                message,
+                canRetry: true,
+                conversationId: targetConversationId,
+              }
+        );
+        if (!targetConversationId || activeConversationIdRef.current === targetConversationId) {
+          setPendingUserMessage(null);
+          setChatError(message);
+        }
+      } finally {
+        if (activeVideoJobIdRef.current === jobId) {
+          activeVideoJobIdRef.current = null;
+          activeVideoConvIdRef.current = null;
+        }
+        if (videoPollControllerRef.current === pollController) {
+          videoPollControllerRef.current = null;
+        }
+        setGeneratingAiVideo(false);
+      }
+    },
+    [activeCategoryId, getWarmIdToken, user.uid]
+  );
+
+  // Recover any active background video job on load / refresh
+  useEffect(() => {
+    let cancelled = false;
+    const recover = async () => {
+      try {
+        const token = await getWarmIdToken();
+        const res = await fetch('/api/ai-videos', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          jobs?: VideoJobInfo[];
+          usage?: AiVideoUsageQuota;
+        };
+        if (cancelled) return;
+        if (data.usage) setAiVideoUsage(data.usage);
+
+        const activeJob = data.jobs?.find((j) =>
+          ['waiting', 'queued', 'preparing', 'generating', 'processing', 'saving'].includes(
+            j.status
+          )
+        );
+        if (activeJob && !activeVideoJobIdRef.current) {
+          void pollVideoJobUntilTerminal(
+            activeJob.jobId,
+            activeJob.conversationId ?? null,
+            {
+              initialStatus: activeJob.status,
+              initialStage: activeJob.stageLabel,
+              initialProgress: activeJob.progress ?? null,
+              initialCanCancel: activeJob.canCancel,
+              skipUserSave: true,
+            }
+          );
+        }
+      } catch {
+        // Non-blocking background check
+      }
+    };
+    void recover();
+    return () => {
+      cancelled = true;
+    };
+  }, [user.uid, getWarmIdToken, pollVideoJobUntilTerminal]);
+
+  const handleRetryAiVideoJob = async (jobIdToRetry: string) => {
+    if (!jobIdToRetry || generatingAiVideo) return;
+    setChatError(null);
+    setAiVideoFailedJob(null);
+    try {
+      const token = await getWarmIdToken();
+      const res = await fetch(`/api/ai-videos/${encodeURIComponent(jobIdToRetry)}/retry`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ preferredLanguage }),
+      });
+      const payload = (await res.json()) as VideoJobInfo & {
+        usage?: AiVideoUsageQuota;
+        error?: string;
+      };
+      if (payload.usage) setAiVideoUsage(payload.usage);
+      if (!res.ok) {
+        throw new Error(payload.error || 'Não foi possível retomar a geração do vídeo.');
+      }
+
+      void pollVideoJobUntilTerminal(
+        payload.jobId,
+        payload.conversationId ?? activeConversationIdRef.current,
+        {
+          initialStatus: payload.status,
+          initialStage: payload.stageLabel,
+          initialProgress: payload.progress ?? null,
+          initialCanCancel: payload.canCancel,
+          skipUserSave: true,
+        }
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Erro ao retomar a geração do vídeo.';
+      setChatError(msg);
+      setAiVideoFailedJob({
+        jobId: jobIdToRetry,
+        message: msg,
+        canRetry: true,
+        conversationId: activeConversationIdRef.current,
+      });
     }
   };
 
@@ -1995,7 +2427,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     }
   ) => {
     const promptText = (overridePrompt ?? inputText).trim();
-    if (!promptText || promptText.length < 3 || isGenerating || inFlightRef.current) {
+    if (!promptText || promptText.length < 3 || generatingAiVideo) {
       if (promptText.length > 0 && promptText.length < 3) {
         setChatError('Descreve a cena e movimento do vídeo com pelo menos 3 caracteres.');
       }
@@ -2027,21 +2459,14 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     const skipUserSave = Boolean(overrideConfig?.skipUserSave);
     const boundedPrompt = promptText.slice(0, 1000);
 
-    const epoch = ++requestEpochRef.current;
-    inFlightRef.current = true;
-    userAbortedRef.current = false;
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
     setChatError(null);
     setLastFailedRequest(null);
-    setIsGenerating(true);
+    setAiVideoFailedJob(null);
     setGeneratingAiVideo(true);
-    setGeneratingAiImages(false);
-    setGeneratingVisual(false);
-    setAiVideoProgress(8);
-    setAiVideoStage('A iniciar geração real de vídeo IA...');
-    setStreamingContent('');
+    setAiVideoJobStatus('waiting');
+    setAiVideoProgress(null);
+    setAiVideoStage('Aguardando');
+    setAiVideoCanCancel(true);
     setPendingUserMessage(
       skipUserSave
         ? null
@@ -2069,7 +2494,6 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
 
     userInteractedConvRef.current = true;
     const userMsgId = skipUserSave ? null : createNewMessageId();
-    const modelMsgId = createNewMessageId();
     setPendingUserMessageId(userMsgId);
     const userDisplayContent = activeRef
       ? `[Imagem inicial: ${activeRef.name}]\n\n${boundedPrompt}`
@@ -2091,7 +2515,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             saveToCloud: settingsRef.current.privacy.saveCloudHistory,
             messageId: userMsgId ?? undefined,
           }).then((savedUserId) => {
-            if (requestEpochRef.current === epoch) {
+            if (activeConversationIdRef.current === targetConversationId) {
               setPendingUserMessageId(savedUserId);
             }
             return savedUserId;
@@ -2104,16 +2528,28 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         setDraftConversationId(createNewConversationId());
       }
 
+      const activeVideoProvider = videoProviders.find((p) => p.configured) ?? videoProviders[0] ?? null;
+      const vidSig = `${targetConversationId}|${boundedPrompt}|${aspectToUse}|${durationToUse}|${resolutionToUse}|${activeVideoProvider?.id || 'default'}|${Boolean(activeRef)}`;
+      const videoIdempotencyKey =
+        activeVideoIdempRef.current?.signature === vidSig
+          ? activeVideoIdempRef.current.key
+          : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `vid_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      activeVideoIdempRef.current = { signature: vidSig, key: videoIdempotencyKey };
+
       const idToken = await getWarmIdToken();
       const startRes = await fetch('/api/ai-videos', {
         method: 'POST',
-        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           prompt: boundedPrompt,
+          conversationId: targetConversationId,
+          idempotencyKey: videoIdempotencyKey,
+          provider: activeVideoProvider?.id,
           aspectRatio: aspectToUse,
           duration: durationToUse,
           resolution: resolutionToUse,
@@ -2125,12 +2561,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         }),
       });
 
-      const startPayload = (await startRes.json()) as {
-        jobId?: string;
-        status?: string;
-        progress?: number;
+      const startPayload = (await startRes.json()) as Partial<VideoJobInfo> & {
         stage?: string;
-        modelUsed?: string;
         usage?: AiVideoUsageQuota;
         error?: string;
       };
@@ -2146,204 +2578,38 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         );
       }
 
-      const jobId = startPayload.jobId;
-      activeVideoJobIdRef.current = jobId;
-      setAiVideoProgress(startPayload.progress ?? 12);
-      setAiVideoStage(startPayload.stage ?? 'A interpretar cena e movimento...');
-
-      let finalModelUsed = startPayload.modelUsed || 'gemini-omni-1.2-flash';
-      let finalMimeType = 'video/mp4';
-      const pollDeadline = Date.now() + 210_000;
-
-      while (true) {
-        if (controller.signal.aborted || requestEpochRef.current !== epoch) {
-          throw new DOMException('Aborted', 'AbortError');
-        }
-        if (Date.now() > pollDeadline) {
-          throw new Error(
-            'A geração do vídeo excedeu o tempo máximo de espera. Tenta novamente com 5s ou 360p/720p.'
-          );
-        }
-
-        await new Promise<void>((resolve, reject) => {
-          const timer = window.setTimeout(resolve, 2000);
-          controller.signal.addEventListener(
-            'abort',
-            () => {
-              window.clearTimeout(timer);
-              reject(new DOMException('Aborted', 'AbortError'));
-            },
-            { once: true }
-          );
-        });
-
-        const freshToken = await getWarmIdToken();
-        const statusRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}`, {
-          signal: controller.signal,
-          headers: { Authorization: `Bearer ${freshToken}` },
-        });
-        const statusPayload = (await statusRes.json()) as {
-          status?: string;
-          progress?: number;
-          stage?: string;
-          modelUsed?: string;
-          mimeType?: string;
-          error?: string;
-          usage?: AiVideoUsageQuota;
-        };
-
-        if (statusPayload.usage) {
-          setAiVideoUsage(statusPayload.usage);
-        }
-
-        if (!statusRes.ok) {
-          throw new Error(statusPayload.error || 'Erro ao acompanhar o progresso do vídeo.');
-        }
-
-        if (typeof statusPayload.progress === 'number') {
-          setAiVideoProgress(statusPayload.progress);
-        }
-        if (statusPayload.stage) {
-          setAiVideoStage(statusPayload.stage);
-        }
-        if (statusPayload.modelUsed) {
-          finalModelUsed = statusPayload.modelUsed;
-        }
-        if (statusPayload.mimeType) {
-          finalMimeType = statusPayload.mimeType;
-        }
-
-        if (statusPayload.status === 'completed') {
-          break;
-        }
-        if (statusPayload.status === 'failed') {
-          throw new Error(
-            statusPayload.error ||
-              'O serviço real de geração de vídeo não conseguiu concluir este pedido.'
-          );
-        }
-        if (statusPayload.status === 'cancelled') {
-          throw new DOMException('Cancelled', 'AbortError');
-        }
-      }
-
-      setAiVideoProgress(98);
-      setAiVideoStage('A transferir ficheiro MP4 final...');
-
-      const contentToken = await getWarmIdToken();
-      const contentRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}/content`, {
-        signal: controller.signal,
-        headers: { Authorization: `Bearer ${contentToken}` },
-      });
-      if (!contentRes.ok) {
-        throw new Error('O vídeo foi processado, mas não foi possível descarregar o ficheiro.');
-      }
-      const videoBlob = await contentRes.blob();
-
-      if (requestEpochRef.current !== epoch) return;
-
-      const createdAt = Date.now();
-      const record: GeneratedAiVideoRecord = {
-        videoId: jobId,
-        userId: user.uid,
-        conversationId: targetConversationId,
-        prompt: boundedPrompt,
-        aspectRatio: aspectToUse,
-        duration: durationToUse,
-        resolution: resolutionToUse,
-        modelUsed: finalModelUsed,
-        mimeType: videoBlob.type || finalMimeType,
-        sizeBytes: videoBlob.size,
-        hasReferenceImage: Boolean(activeRef),
-        createdAt,
-        videoBlob,
-      };
-
-      await saveAiVideo(record);
-
-      const meta: AiVideoMessageMeta = {
-        videoId: record.videoId,
-        prompt: record.prompt,
-        aspectRatio: record.aspectRatio,
-        duration: record.duration,
-        resolution: record.resolution,
-        modelUsed: record.modelUsed,
-        hasReferenceImage: record.hasReferenceImage,
-        mimeType: record.mimeType,
-        createdAt: record.createdAt,
-      };
-
-      const formattedMessage = serializeAiVideoMessage(meta);
-      const latestExistingMs = messagesRef.current.reduce(
-        (max, m) => Math.max(max, getTimestampMillis(m.createdAt, extractEmbeddedTimestampMsFromId(m.id))),
-        0
-      );
-      const safeTurnBaseMs = Math.max(Date.now(), latestExistingMs + 1);
-      const optimisticItems: ChatMessage[] = [];
-      if (!skipUserSave && userMsgId) {
-        optimisticItems.push({
-          id: userMsgId,
-          conversationId: targetConversationId,
-          userId: user.uid,
-          role: 'user',
-          content: userDisplayContent.slice(0, BLUEPRINT_LIMITS.MESSAGE_CONTENT_MAX),
-          createdAt: makeTimestampFromMillis(safeTurnBaseMs),
-        });
-      }
-      optimisticItems.push({
-        id: modelMsgId,
-        conversationId: targetConversationId,
-        userId: user.uid,
-        role: 'model',
-        content: formattedMessage,
-        createdAt: makeTimestampFromMillis(safeTurnBaseMs + 1),
-      });
-
-      setOptimisticMessages((prev) => [...prev, ...optimisticItems]);
-      setPendingUserMessage(null);
-      setPendingUserMessageId(null);
-
+      activeVideoIdempRef.current = null;
       if (!overridePrompt) {
         setInputText('');
         setAiVideoRefImage(null);
         setAiVideoRightsConfirmed(false);
       }
 
-      void userSavePromise
-        .catch(() => null)
-        .then(() =>
-          saveMessageToConversation({
-            uid: user.uid,
-            conversationId: targetConversationId,
-            conversationExists: true,
-            categoryId: activeCategoryId,
-            role: 'model',
-            content: formattedMessage,
-            currentMessageCount: skipUserSave ? currentCount : currentCount + 1,
-            saveToCloud: settingsRef.current.privacy.saveCloudHistory,
-            messageId: modelMsgId,
-          })
-        )
-        .catch(() => {});
+      void pollVideoJobUntilTerminal(startPayload.jobId, targetConversationId, {
+        initialStatus: startPayload.status ?? 'queued',
+        initialStage: startPayload.stageLabel || startPayload.stage || 'Na fila',
+        initialProgress:
+          typeof startPayload.progress === 'number' ? startPayload.progress : null,
+        initialCanCancel: startPayload.canCancel ?? true,
+        userSavePromise,
+        skipUserSave,
+        userMsgId,
+        userDisplayContent,
+        currentCount,
+        categoryId: activeCategoryId,
+      });
     } catch (err) {
-      if (requestEpochRef.current !== epoch) return;
-      if (err instanceof DOMException && err.name === 'AbortError' && userAbortedRef.current) {
-        return;
-      }
+      activeVideoIdempRef.current = null;
       setPendingUserMessage(null);
+      setGeneratingAiVideo(false);
+      setAiVideoJobStatus('failed');
+      setAiVideoStage('Falhou');
+      setAiVideoCanCancel(false);
       setChatError(
         err instanceof Error
           ? err.message
           : 'Erro ao gerar vídeo com IA. Tenta novamente em instantes.'
       );
-    } finally {
-      activeVideoJobIdRef.current = null;
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null;
-      }
-      inFlightRef.current = false;
-      setIsGenerating(false);
-      setGeneratingAiVideo(false);
     }
   };
 
@@ -4008,7 +4274,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         <main
           ref={scrollContainerRef}
           onScroll={handleScrollContainerScroll}
-          className="flex-1 overflow-y-auto"
+          className="flex-1 overflow-y-auto scroll-pb-8 overscroll-contain"
         >
           {!health.checking && healthExplicitlyMissingKey && (
             <div className="w-full max-w-5xl xl:max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 pt-3">
@@ -4194,7 +4460,11 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                   <MessageBubble role="user" content={pendingUserMessage} />
                 )}
 
-              {isGenerating && !streamingContent && (
+              {(isGenerating ||
+                (generatingAiVideo &&
+                  (!activeVideoConvIdRef.current ||
+                    activeVideoConvIdRef.current === activeConversationId))) &&
+                !streamingContent && (
                 <div className="w-full py-1 luc-animate-in">
                   <div className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-200">
                     <LucLogo size={18} className="shrink-0" />
@@ -4205,7 +4475,11 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                     </div>
                     <span className="text-xs sm:text-sm font-medium">
                       {generatingAiVideo
-                        ? `${aiVideoStage || ui.generatingVideo} (${aiVideoProgress}% · ${aiVideoElapsedSec}s)`
+                        ? `${aiVideoStage || ui.generatingVideo} (${
+                            typeof aiVideoProgress === 'number'
+                              ? `${aiVideoProgress}% · `
+                              : ''
+                          }${aiVideoElapsedSec}s)`
                         : generatingAiImages
                           ? `A gerar ${aiImageCount} ${aiImageCount === 1 ? 'imagem com IA' : 'imagens com IA'} (${aiImageElapsedSec}s)...`
                           : generatingPdf
@@ -4310,7 +4584,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                 </div>
               )}
 
-              <div ref={messagesEndRef} className="h-2" />
+              <div ref={messagesEndRef} className="h-6 sm:h-8 shrink-0" />
             </div>
           )}
         </main>
@@ -4448,6 +4722,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                     availableProviders={availableImageProviders}
                     provider={aiImageProvider}
                     onChangeProvider={setAiImageProvider}
+                    openAiStatus={openAiImageStatus}
                     referenceImage={aiRefImage}
                     onPickReferenceFile={(file) => void handlePickAiReferenceFile(file)}
                     onRemoveReferenceImage={() => {
@@ -4487,13 +4762,22 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                     rightsConfirmed={aiVideoRightsConfirmed}
                     onChangeRightsConfirmed={setAiVideoRightsConfirmed}
                     isGenerating={generatingAiVideo}
+                    jobStatus={aiVideoJobStatus}
                     progressPercent={aiVideoProgress}
                     progressStage={aiVideoStage}
+                    canCancel={aiVideoCanCancel}
                     elapsedSeconds={aiVideoElapsedSec}
+                    failedError={aiVideoFailedJob}
                     usage={aiVideoUsage}
                     videoConfigured={health.checking || Boolean(health.videoGenerationConfigured)}
+                    videoProvider={videoProviders.find((p) => p.configured) ?? videoProviders[0] ?? null}
                     onGenerate={() => void handleGenerateAiVideo()}
-                    onCancelGeneration={handleStopGeneration}
+                    onCancelGeneration={() => void handleCancelAiVideo()}
+                    onRetryGeneration={
+                      aiVideoFailedJob
+                        ? () => void handleRetryAiVideoJob(aiVideoFailedJob.jobId)
+                        : undefined
+                    }
                     onClose={() => setVideoMode(false)}
                   />
                 </div>

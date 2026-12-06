@@ -1,10 +1,12 @@
 import React, { useRef } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   CheckCircle2,
   Film,
   ImagePlus,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   X,
@@ -13,10 +15,13 @@ import {
   AI_VIDEO_DURATIONS,
   AI_VIDEO_FORMATS,
   AI_VIDEO_RESOLUTIONS,
+  VIDEO_JOB_STAGE_LABELS,
   type AiVideoAspectRatio,
   type AiVideoDuration,
   type AiVideoResolution,
   type AiVideoUsageQuota,
+  type VideoJobStatus,
+  type VideoProviderCapabilities,
 } from '../types/luc';
 import type { ReferenceImageDraft } from './AiImageStudioPanel';
 
@@ -35,15 +40,30 @@ interface AiVideoStudioPanelProps {
   rightsConfirmed: boolean;
   onChangeRightsConfirmed: (confirmed: boolean) => void;
   isGenerating: boolean;
-  progressPercent: number;
+  jobStatus: VideoJobStatus | null;
+  progressPercent: number | null;
   progressStage: string;
+  canCancel: boolean;
   elapsedSeconds: number;
+  failedError: { message: string; canRetry: boolean } | null;
   usage: AiVideoUsageQuota | null;
   videoConfigured: boolean;
+  videoProvider?: VideoProviderCapabilities | null;
   onGenerate: () => void;
   onCancelGeneration: () => void;
+  onRetryGeneration?: () => void;
   onClose: () => void;
 }
+
+const ORDERED_PROCESSING_STEPS: Array<{ status: VideoJobStatus; label: string }> = [
+  { status: 'waiting', label: 'Aguardando' },
+  { status: 'queued', label: 'Na fila' },
+  { status: 'preparing', label: 'A preparar' },
+  { status: 'generating', label: 'A gerar vídeo' },
+  { status: 'processing', label: 'A processar' },
+  { status: 'saving', label: 'A guardar' },
+  { status: 'completed', label: 'Concluído' },
+];
 
 export function AiVideoStudioPanel({
   prompt,
@@ -60,22 +80,39 @@ export function AiVideoStudioPanel({
   rightsConfirmed,
   onChangeRightsConfirmed,
   isGenerating,
+  jobStatus,
   progressPercent,
   progressStage,
+  canCancel,
   elapsedSeconds,
+  failedError,
   usage,
   videoConfigured,
+  videoProvider = null,
   onGenerate,
   onCancelGeneration,
+  onRetryGeneration,
   onClose,
 }: AiVideoStudioPanelProps) {
   const refFileInput = useRef<HTMLInputElement | null>(null);
+
+  const supportedFormats = videoProvider?.supportedAspectRatios;
+  const supportedDurations = videoProvider?.supportedDurations;
+  const supportedResolutions = videoProvider?.supportedResolutions;
+  const supportsImageToVideo = videoProvider ? videoProvider.supportsImageToVideo : true;
 
   const canSubmit =
     videoConfigured &&
     prompt.trim().length >= 3 &&
     !isGenerating &&
     (!referenceImage || rightsConfirmed);
+
+  const activeStepIdx = jobStatus
+    ? ORDERED_PROCESSING_STEPS.findIndex((s) => s.status === jobStatus)
+    : -1;
+  const resolvedStageLabel =
+    progressStage ||
+    (jobStatus ? VIDEO_JOB_STAGE_LABELS[jobStatus] : 'A processar vídeo...');
 
   return (
     <div className="mb-2.5 rounded-2xl bg-slate-50/95 dark:bg-[#070D20] border border-teal-500/35 p-3 sm:p-3.5 space-y-3 shadow-lg shadow-teal-950/20 luc-animate-in">
@@ -90,7 +127,9 @@ export function AiVideoStudioPanel({
               Estúdio de Vídeos IA
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Gera vídeos originais a partir de texto ou anima uma imagem inicial
+              {videoProvider
+                ? `${videoProvider.label} · ${videoProvider.supportsTextToVideo ? 'Texto para vídeo' : ''}${videoProvider.supportsImageToVideo ? ' · Imagem para vídeo' : ''}`
+                : 'Gera vídeos a partir de texto ou anima uma imagem inicial'}
             </p>
           </div>
         </div>
@@ -149,14 +188,25 @@ export function AiVideoStudioPanel({
         />
 
         {isGenerating ? (
-          <button
-            type="button"
-            onClick={onCancelGeneration}
-            className="min-h-[42px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shrink-0 transition-colors"
-          >
-            <Loader2 className="w-4 h-4 animate-spin" />
-            <span>Cancelar</span>
-          </button>
+          canCancel ? (
+            <button
+              type="button"
+              onClick={onCancelGeneration}
+              className="min-h-[42px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shrink-0 transition-colors"
+            >
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Cancelar</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="min-h-[42px] px-4 rounded-xl bg-teal-600/60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shrink-0 cursor-not-allowed"
+            >
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>A guardar...</span>
+            </button>
+          )
         ) : (
           <button
             type="button"
@@ -175,23 +225,76 @@ export function AiVideoStudioPanel({
         <div
           role="status"
           aria-live="polite"
-          className="rounded-xl bg-teal-500/10 border border-teal-500/30 p-3 space-y-2"
+          className="rounded-xl bg-teal-500/10 border border-teal-500/30 p-3 space-y-2.5"
         >
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="font-medium text-teal-900 dark:text-teal-200 inline-flex items-center gap-2">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-400 shrink-0" />
-              <span>{progressStage || 'A processar vídeo com inteligência artificial...'}</span>
+              <span>{resolvedStageLabel}</span>
             </span>
             <span className="font-mono text-[11px] text-teal-700 dark:text-teal-300 tabular-nums shrink-0">
-              {Math.max(5, Math.min(99, progressPercent))}% · {elapsedSeconds}s
+              {typeof progressPercent === 'number'
+                ? `${Math.max(0, Math.min(100, progressPercent))}% · ${elapsedSeconds}s`
+                : `${elapsedSeconds}s`}
             </span>
           </div>
+
           <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/10 overflow-hidden">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-teal-400 via-violet-500 to-purple-500 transition-all duration-500"
-              style={{ width: `${Math.max(8, Math.min(99, progressPercent))}%` }}
-            />
+            {typeof progressPercent === 'number' ? (
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-teal-400 via-violet-500 to-purple-500 transition-all duration-500"
+                style={{ width: `${Math.max(4, Math.min(100, progressPercent))}%` }}
+              />
+            ) : (
+              <div className="h-full w-2/5 rounded-full bg-gradient-to-r from-teal-400 via-violet-500 to-purple-500 animate-pulse" />
+            )}
           </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+            {ORDERED_PROCESSING_STEPS.map((step, idx) => {
+              const done = activeStepIdx > idx;
+              const current = activeStepIdx === idx;
+              return (
+                <span
+                  key={step.status}
+                  className={`px-2 py-0.5 rounded-md border transition-colors ${
+                    current
+                      ? 'bg-teal-500/20 border-teal-400/50 text-teal-800 dark:text-teal-200 font-semibold'
+                      : done
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-white/40 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {step.label}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Specific Error + Manual Retry Bar */}
+      {!isGenerating && failedError && (
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-3 py-2.5 text-xs text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+            <span>
+              <strong>{VIDEO_JOB_STAGE_LABELS.failed}:</strong> {failedError.message}
+            </span>
+          </div>
+          {failedError.canRetry && onRetryGeneration && (
+            <button
+              type="button"
+              onClick={onRetryGeneration}
+              className="min-h-[34px] px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Tentar novamente</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -205,13 +308,15 @@ export function AiVideoStudioPanel({
           <div className="grid grid-cols-2 gap-1">
             {AI_VIDEO_FORMATS.map((fmt) => {
               const active = aspectRatio === fmt.id;
+              const supported = !supportedFormats || supportedFormats.includes(fmt.id);
               return (
                 <button
                   key={fmt.id}
                   type="button"
-                  disabled={isGenerating}
+                  disabled={isGenerating || !supported}
+                  title={!supported ? 'Formato não suportado por este fornecedor' : fmt.label}
                   onClick={() => onChangeAspectRatio(fmt.id)}
-                  className={`min-h-[34px] px-2 rounded-lg text-[11px] font-medium border transition-colors truncate ${
+                  className={`min-h-[34px] px-2 rounded-lg text-[11px] font-medium border transition-colors truncate disabled:opacity-40 ${
                     active
                       ? 'bg-teal-600 border-teal-500 text-white'
                       : 'bg-white dark:bg-[#040712] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-teal-400/50'
@@ -232,13 +337,15 @@ export function AiVideoStudioPanel({
           <div className="grid grid-cols-4 gap-1">
             {AI_VIDEO_DURATIONS.map((dur) => {
               const active = duration === dur.id;
+              const supported = !supportedDurations || supportedDurations.includes(dur.id);
               return (
                 <button
                   key={dur.id}
                   type="button"
-                  disabled={isGenerating}
+                  disabled={isGenerating || !supported}
+                  title={!supported ? 'Duração não suportada por este fornecedor' : dur.label}
                   onClick={() => onChangeDuration(dur.id)}
-                  className={`min-h-[34px] px-1 rounded-lg text-[11px] font-medium border transition-colors truncate ${
+                  className={`min-h-[34px] px-1 rounded-lg text-[11px] font-medium border transition-colors truncate disabled:opacity-40 ${
                     active
                       ? 'bg-violet-600 border-violet-500 text-white'
                       : 'bg-white dark:bg-[#040712] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-violet-400/50'
@@ -259,14 +366,15 @@ export function AiVideoStudioPanel({
           <div className="grid grid-cols-3 gap-1">
             {AI_VIDEO_RESOLUTIONS.map((resOpt) => {
               const active = resolution === resOpt.id;
+              const supported = !supportedResolutions || supportedResolutions.includes(resOpt.id);
               return (
                 <button
                   key={resOpt.id}
                   type="button"
-                  disabled={isGenerating}
-                  title={resOpt.label}
+                  disabled={isGenerating || !supported}
+                  title={!supported ? 'Resolução não suportada por este fornecedor' : resOpt.label}
                   onClick={() => onChangeResolution(resOpt.id)}
-                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-medium border transition-colors truncate ${
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-medium border transition-colors truncate disabled:opacity-40 ${
                     active
                       ? 'bg-teal-600 border-teal-500 text-white'
                       : 'bg-white dark:bg-[#040712] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-teal-400/50'
@@ -298,9 +406,9 @@ export function AiVideoStudioPanel({
             />
             <button
               type="button"
-              disabled={isGenerating}
+              disabled={isGenerating || !supportsImageToVideo}
               onClick={() => refFileInput.current?.click()}
-              className="w-full min-h-[34px] px-2.5 rounded-lg bg-white dark:bg-[#040712] border border-slate-200 dark:border-white/12 hover:border-teal-400/50 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 truncate"
+              className="w-full min-h-[34px] px-2.5 rounded-lg bg-white dark:bg-[#040712] border border-slate-200 dark:border-white/12 hover:border-teal-400/50 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 truncate disabled:opacity-45"
             >
               <ImagePlus className="w-3.5 h-3.5 text-teal-500 shrink-0" />
               <span className="truncate">

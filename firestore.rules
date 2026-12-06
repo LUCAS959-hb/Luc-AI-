@@ -63,7 +63,7 @@ service cloud.firestore {
         data.preferredLanguage is string &&
         data.preferredLanguage.size() >= 2 &&
         data.preferredLanguage.size() <= 10 &&
-        data.preferredLanguage in ['pt', 'en', 'es', 'fr'] &&
+        data.preferredLanguage in ['pt', 'en', 'es', 'fr', 'zh', 'de', 'it', 'ja'] &&
         data.lastActiveConversationId is string &&
         data.lastActiveConversationId.size() <= 128 &&
         data.createdAt is timestamp &&

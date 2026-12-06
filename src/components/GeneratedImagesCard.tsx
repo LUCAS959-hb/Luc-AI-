@@ -122,9 +122,18 @@ export function GeneratedImagesCard({
   const effectiveResolution: AiImageResolution | undefined =
     resolvedBatch?.resolution ?? cloudRecord?.resolution ?? meta?.resolution;
   const effectiveProvider = resolvedBatch?.provider ?? cloudRecord?.provider ?? meta?.provider;
+  const effectiveModel = resolvedBatch?.modelUsed ?? cloudRecord?.modelUsed ?? meta?.modelUsed;
   const effectiveHasRef = Boolean(
     resolvedBatch?.hasReferenceImage ?? cloudRecord?.hasReferenceImage ?? meta?.hasReferenceImage
   );
+  const providerDisplay =
+    effectiveProvider === 'openai'
+      ? `OpenAI${effectiveModel ? ` (${effectiveModel})` : ''}`
+      : effectiveProvider === 'gemini'
+        ? 'Gemini IA'
+        : effectiveProvider === 'stable-diffusion'
+          ? 'Stable Diffusion'
+          : effectiveProvider;
 
   const displayImages = useMemo<GeneratedAiImageItem[]>(() => {
     const cloudUrls = cloudRecord?.imageUrls ?? meta?.imageUrls ?? [];
@@ -272,7 +281,7 @@ export function GeneratedImagesCard({
                 <p className="text-[11px] text-slate-400 truncate">
                   {displayImages.length}{' '}
                   {displayImages.length === 1 ? 'imagem gerada' : 'imagens geradas'}
-                  {effectiveProvider ? ` · ${effectiveProvider}` : ''}
+                  {providerDisplay ? ` · ${providerDisplay}` : ''}
                   {effectiveHasRef ? ' · Com foto de referência' : ''}
                 </p>
               )}

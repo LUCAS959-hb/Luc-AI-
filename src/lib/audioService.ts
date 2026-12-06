@@ -168,6 +168,10 @@ class TtsAudioController {
         en: 'en-US',
         es: 'es-ES',
         fr: 'fr-FR',
+        zh: 'zh-CN',
+        de: 'de-DE',
+        it: 'it-IT',
+        ja: 'ja-JP',
       };
       const targetLang = langMap[preferredLanguage] ?? 'pt-PT';
       utterance.lang = targetLang;

@@ -1,24 +1,34 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   Download,
   Film,
+  Loader2,
   Maximize2,
   RefreshCw,
   Share2,
   Trash2,
   X,
 } from 'lucide-react';
+import { auth } from '../lib/firebase';
 import {
   downloadGeneratedVideo,
   getAiVideoById,
+  saveAiVideo,
   shareGeneratedVideo,
   subscribeAiVideoHistory,
 } from '../lib/videoHistoryStore';
 import {
   AI_VIDEO_FORMATS,
+  VIDEO_JOB_STAGE_LABELS,
+  type AiVideoAspectRatio,
+  type AiVideoDuration,
   type AiVideoMessageMeta,
+  type AiVideoResolution,
   type GeneratedAiVideoRecord,
+  type VideoJobInfo,
+  type VideoJobStatus,
 } from '../types/luc';
 
 interface GeneratedVideoCardProps {
@@ -29,6 +39,15 @@ interface GeneratedVideoCardProps {
   onRegenerate?: (meta: AiVideoMessageMeta) => void;
   onDelete?: (videoId: string) => void;
 }
+
+const ACTIVE_STATUSES = new Set<VideoJobStatus>([
+  'waiting',
+  'queued',
+  'preparing',
+  'generating',
+  'processing',
+  'saving',
+]);
 
 export function GeneratedVideoCard({
   uid,
@@ -43,35 +62,162 @@ export function GeneratedVideoCard({
     directRecord ?? null
   );
   const [loadingRecord, setLoadingRecord] = useState(!directRecord && Boolean(targetVideoId));
+  const [remoteJob, setRemoteJob] = useState<VideoJobInfo | null>(null);
+  const [remoteFetchError, setRemoteFetchError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [videoUrl, setVideoUrl] = useState<string>('');
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [downloaded, setDownloaded] = useState(false);
   const [shared, setShared] = useState(false);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    if (directRecord) {
-      setResolvedRecord(directRecord);
-      setLoadingRecord(false);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const fetchContentFromServer = useCallback(
+    async (
+      videoId: string,
+      jobMeta?: Partial<{
+        prompt: string;
+        aspectRatio: AiVideoAspectRatio;
+        duration: AiVideoDuration;
+        resolution: AiVideoResolution;
+        modelUsed: string;
+        hasReferenceImage: boolean;
+        mimeType: string;
+        conversationId: string | null;
+        storagePath: string | null;
+        downloadUrl: string | null;
+        createdAt: number;
+      }>
+    ): Promise<GeneratedAiVideoRecord | null> => {
+      const currentUser = auth.currentUser;
+      if (!currentUser) return null;
+      const token = await currentUser.getIdToken(false);
+      const res = await fetch(`/api/ai-videos/${encodeURIComponent(videoId)}/content`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        return null;
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+
+      const rec: GeneratedAiVideoRecord = {
+        videoId,
+        userId: uid,
+        conversationId: jobMeta?.conversationId ?? undefined,
+        prompt: jobMeta?.prompt ?? meta?.prompt ?? 'Vídeo gerado com IA',
+        aspectRatio: jobMeta?.aspectRatio ?? meta?.aspectRatio ?? '16:9',
+        duration: jobMeta?.duration ?? meta?.duration ?? '8s',
+        resolution: jobMeta?.resolution ?? meta?.resolution ?? '720p',
+        modelUsed: jobMeta?.modelUsed ?? meta?.modelUsed ?? 'gemini-omni-1.2-flash',
+        hasReferenceImage: Boolean(jobMeta?.hasReferenceImage ?? meta?.hasReferenceImage),
+        mimeType: blob.type || jobMeta?.mimeType || meta?.mimeType || 'video/mp4',
+        sizeBytes: blob.size,
+        storagePath: jobMeta?.storagePath ?? meta?.storagePath,
+        downloadUrl: jobMeta?.downloadUrl ?? meta?.downloadUrl,
+        videoBlob: blob,
+        createdAt: jobMeta?.createdAt ?? meta?.createdAt ?? Date.now(),
+      };
+      await saveAiVideo(rec).catch(() => {});
+      return rec;
+    },
+    [uid, meta]
+  );
+
+  const loadFromLocalOrServer = useCallback(async () => {
+    if (!targetVideoId) {
+      if (isMountedRef.current) setLoadingRecord(false);
       return;
     }
-    if (!targetVideoId) {
+
+    const local = await getAiVideoById(uid, targetVideoId);
+    if (local?.videoBlob) {
+      if (isMountedRef.current) {
+        setResolvedRecord(local);
+        setRemoteFetchError(null);
+        setLoadingRecord(false);
+      }
+      return;
+    }
+
+    // Attempt fetching persistent status & file from Cloud SQL / Cloud Storage backend
+    try {
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        if (isMountedRef.current) setLoadingRecord(false);
+        return;
+      }
+      const token = await currentUser.getIdToken(false);
+      const statusRes = await fetch(`/api/ai-videos/${encodeURIComponent(targetVideoId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (statusRes.ok) {
+        const job = (await statusRes.json()) as VideoJobInfo;
+        if (isMountedRef.current) {
+          setRemoteJob(job);
+        }
+        if (job.status === 'completed') {
+          const downloadedRec = await fetchContentFromServer(targetVideoId, {
+            prompt: job.prompt,
+            aspectRatio: job.aspectRatio,
+            duration: job.duration,
+            resolution: job.resolution,
+            modelUsed: job.modelUsed,
+            hasReferenceImage: job.hasReferenceImage,
+            mimeType: job.mimeType,
+            conversationId: job.conversationId ?? null,
+            storagePath: job.storagePath ?? null,
+            downloadUrl: job.downloadUrl ?? null,
+            createdAt: job.createdAt,
+          });
+          if (downloadedRec && isMountedRef.current) {
+            setResolvedRecord(downloadedRec);
+            setRemoteFetchError(null);
+          } else if (isMountedRef.current) {
+            setRemoteFetchError('Não foi possível transferir o ficheiro MP4 guardado.');
+          }
+        }
+      } else if (statusRes.status !== 404) {
+        const errPayload = (await statusRes.json().catch(() => ({}))) as { error?: string };
+        if (isMountedRef.current && errPayload.error) {
+          setRemoteFetchError(errPayload.error);
+        }
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setRemoteFetchError('Não foi possível verificar o vídeo no servidor.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setLoadingRecord(false);
+      }
+    }
+  }, [uid, targetVideoId, fetchContentFromServer]);
+
+  useEffect(() => {
+    if (directRecord?.videoBlob) {
+      setResolvedRecord(directRecord);
       setLoadingRecord(false);
       return;
     }
 
     let cancelled = false;
-    const load = async () => {
-      const found = await getAiVideoById(uid, targetVideoId);
-      if (!cancelled) {
-        setResolvedRecord(found);
-        setLoadingRecord(false);
-      }
+    const run = async () => {
+      if (!cancelled) await loadFromLocalOrServer();
     };
-    void load();
+    void run();
 
     const unsub = subscribeAiVideoHistory((changedUid) => {
-      if (changedUid === uid) {
-        void load();
+      if (changedUid === uid && !cancelled) {
+        void loadFromLocalOrServer();
       }
     });
 
@@ -79,7 +225,22 @@ export function GeneratedVideoCard({
       cancelled = true;
       unsub();
     };
-  }, [uid, targetVideoId, directRecord]);
+  }, [uid, targetVideoId, directRecord, loadFromLocalOrServer]);
+
+  // Poll remote job while active
+  useEffect(() => {
+    if (!remoteJob || !ACTIVE_STATUSES.has(remoteJob.status) || !targetVideoId) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (!cancelled) {
+        void loadFromLocalOrServer();
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [remoteJob, targetVideoId, loadFromLocalOrServer]);
 
   useEffect(() => {
     if (!resolvedRecord?.videoBlob) {
@@ -104,32 +265,93 @@ export function GeneratedVideoCard({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [fullscreenOpen]);
 
-  const effectivePrompt = resolvedRecord?.prompt ?? meta?.prompt ?? 'Vídeo gerado com IA';
-  const effectiveAspect = resolvedRecord?.aspectRatio ?? meta?.aspectRatio ?? '16:9';
-  const effectiveDuration = resolvedRecord?.duration ?? meta?.duration ?? '8s';
-  const effectiveResolution = resolvedRecord?.resolution ?? meta?.resolution ?? '720p';
+  const effectivePrompt =
+    resolvedRecord?.prompt ?? remoteJob?.prompt ?? meta?.prompt ?? 'Vídeo gerado com IA';
+  const effectiveAspect =
+    resolvedRecord?.aspectRatio ?? remoteJob?.aspectRatio ?? meta?.aspectRatio ?? '16:9';
+  const effectiveDuration =
+    resolvedRecord?.duration ?? remoteJob?.duration ?? meta?.duration ?? '8s';
+  const effectiveResolution =
+    resolvedRecord?.resolution ?? remoteJob?.resolution ?? meta?.resolution ?? '720p';
   const effectiveHasRef = Boolean(
-    resolvedRecord?.hasReferenceImage ?? meta?.hasReferenceImage
+    resolvedRecord?.hasReferenceImage ?? remoteJob?.hasReferenceImage ?? meta?.hasReferenceImage
   );
 
   const formatLabel =
     AI_VIDEO_FORMATS.find((f) => f.id === effectiveAspect)?.shortLabel ?? effectiveAspect;
 
   const handleDownload = () => {
-    if (!resolvedRecord) return;
+    if (!resolvedRecord?.videoBlob) return;
     downloadGeneratedVideo(resolvedRecord);
     setDownloaded(true);
     window.setTimeout(() => setDownloaded(false), 1800);
   };
 
   const handleShare = async () => {
-    if (!resolvedRecord) return;
+    if (!resolvedRecord?.videoBlob) return;
     try {
       await shareGeneratedVideo(resolvedRecord);
       setShared(true);
       window.setTimeout(() => setShared(false), 1800);
     } catch {
       // User dismissed share sheet
+    }
+  };
+
+  const handleRetryRemoteJob = async () => {
+    if (!targetVideoId || retrying) return;
+    setRetrying(true);
+    setRemoteFetchError(null);
+    try {
+      const currentUser = auth.currentUser;
+      if (!currentUser) return;
+      const token = await currentUser.getIdToken(false);
+      const res = await fetch(`/api/ai-videos/${encodeURIComponent(targetVideoId)}/retry`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json()) as VideoJobInfo & { error?: string };
+      if (!res.ok) {
+        setRemoteFetchError(data.error || 'Não foi possível retomar a geração.');
+      } else {
+        setRemoteJob(data);
+      }
+    } catch {
+      setRemoteFetchError('Erro de rede ao tentar retomar a tarefa.');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleCancelRemoteJob = async () => {
+    if (!targetVideoId || cancelling) return;
+    setCancelling(true);
+    try {
+      const currentUser = auth.currentUser;
+      if (!currentUser) return;
+      const token = await currentUser.getIdToken(false);
+      const res = await fetch(`/api/ai-videos/${encodeURIComponent(targetVideoId)}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json()) as VideoJobInfo & { error?: string };
+      if (res.ok) {
+        setRemoteJob(data);
+      } else if (data.error) {
+        setRemoteFetchError(data.error);
+      }
+    } catch {
+      setRemoteFetchError('Erro ao cancelar a geração.');
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -142,7 +364,43 @@ export function GeneratedVideoCard({
     );
   }
 
+  if (remoteJob && ACTIVE_STATUSES.has(remoteJob.status)) {
+    const label = remoteJob.stageLabel || VIDEO_JOB_STAGE_LABELS[remoteJob.status];
+    return (
+      <div className="my-2 rounded-2xl border border-teal-500/30 bg-[#070B19] p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2 text-xs font-semibold text-teal-300">
+            <Loader2 className="w-4 h-4 animate-spin text-violet-400" />
+            <span>{label}</span>
+          </span>
+          {remoteJob.canCancel && (
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={() => void handleCancelRemoteJob()}
+              className="min-h-[30px] px-2.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/35 text-[11px] font-medium text-rose-200 disabled:opacity-50"
+            >
+              {cancelling ? 'A cancelar...' : 'Cancelar'}
+            </button>
+          )}
+        </div>
+        <p className="text-xs text-slate-300 italic line-clamp-2">&ldquo;{effectivePrompt}&rdquo;</p>
+        <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+          {typeof remoteJob.progress === 'number' ? (
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-teal-400 via-violet-500 to-purple-500 transition-all duration-500"
+              style={{ width: `${Math.max(4, Math.min(100, remoteJob.progress))}%` }}
+            />
+          ) : (
+            <div className="h-full w-1/3 rounded-full bg-gradient-to-r from-teal-400 via-violet-500 to-purple-500 animate-pulse" />
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (!resolvedRecord || !videoUrl) {
+    const failedMessage = remoteJob?.error || remoteFetchError;
     return (
       <div className="my-2 rounded-2xl border border-slate-200 dark:border-white/12 bg-slate-100/80 dark:bg-[#080E22] p-4 space-y-2.5">
         <div className="flex items-center justify-between gap-2 text-xs">
@@ -168,19 +426,39 @@ export function GeneratedVideoCard({
             &ldquo;{effectivePrompt}&rdquo;
           </p>
         )}
-        <p className="text-xs text-slate-500 dark:text-slate-400">
-          O ficheiro MP4 deste vídeo está guardado localmente apenas no dispositivo onde foi gerado.
-        </p>
-        {meta && onRegenerate && (
-          <button
-            type="button"
-            onClick={() => onRegenerate(meta)}
-            className="min-h-[38px] px-3.5 rounded-xl bg-gradient-to-r from-violet-600 to-teal-500 hover:from-violet-500 hover:to-teal-400 text-white text-xs font-semibold inline-flex items-center gap-1.5"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Regenerar neste dispositivo</span>
-          </button>
+        {failedMessage ? (
+          <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-2.5 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+            <span>{failedMessage}</span>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            O ficheiro MP4 deste vídeo não está disponível neste momento.
+          </p>
         )}
+        <div className="flex flex-wrap items-center gap-2">
+          {remoteJob?.canRetry && (
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={() => void handleRetryRemoteJob()}
+              className="min-h-[36px] px-3.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`} />
+              <span>{retrying ? 'A retomar...' : 'Tentar novamente'}</span>
+            </button>
+          )}
+          {meta && onRegenerate && (
+            <button
+              type="button"
+              onClick={() => onRegenerate(meta)}
+              className="min-h-[36px] px-3.5 rounded-xl bg-gradient-to-r from-violet-600 to-teal-500 hover:from-violet-500 hover:to-teal-400 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Gerar nova variação</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }

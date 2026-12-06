@@ -1,4 +1,5 @@
 import { jsPDF } from 'jspdf';
+import { latexToReadablePlainText } from './markdownMath';
 import type {
   GeneratedVisual,
   PdfDocumentData,
@@ -83,29 +84,108 @@ const PDF_LABELS: Record<
     },
     defaultTitle: 'Document LUC AI',
   },
+  zh: {
+    pageOf: (p, t) => `第 ${p} 页，共 ${t} 页`,
+    abstract: '摘要',
+    references: '参考文献与来源',
+    generatedBy: '本文档由 LUC AI 生成',
+    author: '作者',
+    date: '日期',
+    types: {
+      academic: '学术论文',
+      report: '技术报告',
+      summary: '学习摘要',
+      general: '结构化文档',
+    },
+    defaultTitle: 'LUC AI 文档',
+  },
+  de: {
+    pageOf: (p, t) => `Seite ${p} von ${t}`,
+    abstract: 'Zusammenfassung',
+    references: 'Quellen & Literatur',
+    generatedBy: 'Dokument erstellt von LUC AI',
+    author: 'Autor',
+    date: 'Datum',
+    types: {
+      academic: 'Wissenschaftliche Arbeit',
+      report: 'Technischer Bericht',
+      summary: 'Lernzusammenfassung',
+      general: 'Strukturiertes Dokument',
+    },
+    defaultTitle: 'LUC AI Dokument',
+  },
+  it: {
+    pageOf: (p, t) => `Pagina ${p} di ${t}`,
+    abstract: 'Sommario Esecutivo',
+    references: 'Riferimenti e Fonti',
+    generatedBy: 'Documento generato da LUC AI',
+    author: 'Autore',
+    date: 'Data',
+    types: {
+      academic: 'Lavoro Accademico',
+      report: 'Relazione Tecnica',
+      summary: 'Sintesi di Studio',
+      general: 'Documento Strutturato',
+    },
+    defaultTitle: 'Documento LUC AI',
+  },
+  ja: {
+    pageOf: (p, t) => `${p} / ${t} ページ`,
+    abstract: '概要',
+    references: '参考文献と出典',
+    generatedBy: 'LUC AI によって生成されたドキュメント',
+    author: '作成者',
+    date: '日付',
+    types: {
+      academic: '学術レポート',
+      report: '技術報告書',
+      summary: '学習要約',
+      general: '構造化ドキュメント',
+    },
+    defaultTitle: 'LUC AI ドキュメント',
+  },
 };
 
 /**
  * Normalizes typography so standard PDF WinAnsiEncoding (ISO-8859-1) fonts
  * render accented Latin characters cleanly while safely transliterating
- * symbols outside Latin-1 (e.g. arrows, math glyphs, curly quotes, emojis).
+ * symbols outside Latin-1 (e.g. arrows, subscripts, math glyphs, curly quotes).
  */
 export function sanitizePdfText(raw: string): string {
   if (!raw) return '';
-  const replaced = raw
+  const replaced = latexToReadablePlainText(raw)
     .replace(/\r\n/g, '\n')
     .replace(/[“”«»]/g, '"')
     .replace(/[‘’]/g, "'")
     .replace(/[—–]/g, '-')
     .replace(/…/g, '...')
     .replace(/•/g, '*')
-    .replace(/→/g, '->')
-    .replace(/←/g, '<-')
-    .replace(/↔/g, '<->')
+    .replace(/→|⇒/g, '->')
+    .replace(/←|⇐/g, '<-')
+    .replace(/↔|⇔|⇌/g, '<->')
     .replace(/≥/g, '>=')
     .replace(/≤/g, '<=')
     .replace(/≠/g, '!=')
     .replace(/≈/g, '~=')
+    .replace(/√/g, 'sqrt')
+    .replace(/Δ/g, 'Delta')
+    .replace(/₀/g, '0')
+    .replace(/₁/g, '1')
+    .replace(/₂/g, '2')
+    .replace(/₃/g, '3')
+    .replace(/₄/g, '4')
+    .replace(/₅/g, '5')
+    .replace(/₆/g, '6')
+    .replace(/₇/g, '7')
+    .replace(/₈/g, '8')
+    .replace(/₉/g, '9')
+    .replace(/⁰/g, '^0')
+    .replace(/⁴/g, '^4')
+    .replace(/⁵/g, '^5')
+    .replace(/⁶/g, '^6')
+    .replace(/⁷/g, '^7')
+    .replace(/⁸/g, '^8')
+    .replace(/⁹/g, '^9')
     .replace(/\u00A0/g, ' ');
 
   let out = '';
@@ -221,15 +301,15 @@ async function svgStringToPngDataUrl(
 }
 
 function stripInlineMarkdown(line: string): string {
-  return line
+  const withoutMd = line
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/_([^_]+)_/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .trim();
+    .replace(/`([^`]+)`/g, '$1');
+  return latexToReadablePlainText(withoutMd).trim();
 }
 
 function parseMarkdownTableBlock(lines: string[]): PdfTableData | null {

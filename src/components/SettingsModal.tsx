@@ -376,14 +376,17 @@ export function SettingsModal({
     try {
       setTestingVoice(true);
       const token = await user.getIdToken();
-      const sampleText =
-        settings.appLanguage === 'en'
-          ? 'Hello! I am LUC AI. Your voice settings are ready.'
-          : settings.appLanguage === 'es'
-            ? '¡Hola! Soy LUC AI. Tu configuración de voz está lista.'
-            : settings.appLanguage === 'fr'
-              ? 'Bonjour ! Je suis LUC AI. Votre voix est prête.'
-              : 'Olá! Eu sou o LUC AI. Esta é a tua voz selecionada.';
+      const VOICE_SAMPLE_BY_LANG: Record<PreferredLanguage, string> = {
+        pt: 'Olá! Eu sou o LUC AI. Esta é a tua voz selecionada.',
+        en: 'Hello! I am LUC AI. Your voice settings are ready.',
+        es: '¡Hola! Soy LUC AI. Tu configuración de voz está lista.',
+        fr: 'Bonjour ! Je suis LUC AI. Votre voix est prête.',
+        zh: '你好！我是 LUC AI。你的语音设置已就绪。',
+        de: 'Hallo! Ich bin LUC AI. Deine Spracheinstellungen sind bereit.',
+        it: 'Ciao! Sono LUC AI. Le tue impostazioni vocali sono pronte.',
+        ja: 'こんにちは！私は LUC AI です。音声設定の準備が整いました。',
+      };
+      const sampleText = VOICE_SAMPLE_BY_LANG[settings.appLanguage] ?? VOICE_SAMPLE_BY_LANG.pt;
 
       await ttsAudio.speak(
         sampleText,
@@ -845,6 +848,10 @@ export function SettingsModal({
                         <option value="en">English</option>
                         <option value="es">Español</option>
                         <option value="fr">Français</option>
+                        <option value="zh">中文 (Chinês)</option>
+                        <option value="de">Deutsch (Alemão)</option>
+                        <option value="it">Italiano</option>
+                        <option value="ja">日本語 (Japonês)</option>
                       </select>
                     </div>
 
@@ -867,6 +874,10 @@ export function SettingsModal({
                         <option value="en">Sempre English</option>
                         <option value="es">Sempre Español</option>
                         <option value="fr">Sempre Français</option>
+                        <option value="zh">Sempre 中文 (Chinês)</option>
+                        <option value="de">Sempre Deutsch (Alemão)</option>
+                        <option value="it">Sempre Italiano</option>
+                        <option value="ja">Sempre 日本語 (Japonês)</option>
                       </select>
                     </div>
                   </div>

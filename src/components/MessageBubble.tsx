@@ -1,6 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Component, useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
+import 'katex/contrib/mhchem';
 import {
   Check,
   Copy,
@@ -16,6 +20,11 @@ import {
   ThumbsUp,
   Volume2,
 } from 'lucide-react';
+import {
+  latexToReadablePlainText,
+  preprocessMarkdownAndMath,
+  sanitizeMarkdownUrl,
+} from '../lib/markdownMath';
 import type {
   AiImageMessageMeta,
   AiVideoMessageMeta,
@@ -29,6 +38,68 @@ import { GeneratedPdfCard } from './GeneratedPdfCard';
 import { GeneratedVideoCard } from './GeneratedVideoCard';
 import { LucLogo } from './LucLogo';
 import { VisualDiagramCard } from './VisualDiagramCard';
+
+interface MarkdownErrorBoundaryProps {
+  fallbackText: string;
+  children: React.ReactNode;
+}
+
+interface MarkdownErrorBoundaryState {
+  hasError: boolean;
+}
+
+class MarkdownErrorBoundary extends Component<
+  MarkdownErrorBoundaryProps,
+  MarkdownErrorBoundaryState
+> {
+  state: MarkdownErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): MarkdownErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: MarkdownErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.fallbackText !== this.props.fallbackText) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="whitespace-pre-wrap break-words text-[15px] leading-relaxed">
+          {latexToReadablePlainText(this.props.fallbackText)}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const REMARK_PLUGINS = [
+  [remarkMath, { singleDollarTextMath: true }] as [typeof remarkMath, { singleDollarTextMath: boolean }],
+  remarkGfm,
+];
+
+const REHYPE_PLUGINS = [
+  [
+    rehypeKatex,
+    {
+      strict: 'ignore',
+      throwOnError: false,
+      errorColor: 'currentColor',
+      output: 'htmlAndMathml',
+    },
+  ] as [
+    typeof rehypeKatex,
+    {
+      strict: 'ignore';
+      throwOnError: false;
+      errorColor: string;
+      output: 'htmlAndMathml';
+    },
+  ],
+];
 
 interface MessageBubbleProps {
   uid?: string;
@@ -122,7 +193,7 @@ function parseContentSegments(rawContent: string): ContentSegment[] {
 }
 
 function getCleanPlainText(rawContent: string): string {
-  return rawContent
+  const withoutBlocks = rawContent
     .replace(/```luc-ai-image\s*\n([\s\S]*?)```/g, (_full, jsonStr: string) => {
       try {
         const parsed = JSON.parse(jsonStr) as AiImageMessageMeta;
@@ -156,6 +227,8 @@ function getCleanPlainText(rawContent: string): string {
       }
     })
     .trim();
+
+  return latexToReadablePlainText(withoutBlocks);
 }
 
 const RATINGS_STORAGE_KEY = 'luc_ai_msg_ratings_v1';
@@ -374,68 +447,87 @@ function MessageBubbleComponent({
             />
           ) : (
             <div key={`md_${idx}`} className="luc-prose w-full min-w-0">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                components={{
-                  table({ children }) {
-                    return (
-                      <div className="my-4 w-full overflow-x-auto rounded-2xl border border-slate-200 dark:border-white/12 bg-slate-50/70 dark:bg-[#0B1228]">
-                        <table className="w-full min-w-[460px] sm:min-w-full border-collapse text-left text-xs sm:text-sm tabular-nums">
-                          {children}
-                        </table>
-                      </div>
-                    );
-                  },
-                  code({ className, children, ...props }) {
-                    const match = /language-(\w+)/.exec(className || '');
-                    const codeStr = String(children).replace(/\n$/, '');
-                    const isBlock = Boolean(match) || codeStr.includes('\n');
-
-                    if (!isBlock) {
+              <MarkdownErrorBoundary fallbackText={seg.text}>
+                <ReactMarkdown
+                  remarkPlugins={REMARK_PLUGINS}
+                  rehypePlugins={REHYPE_PLUGINS}
+                  urlTransform={sanitizeMarkdownUrl}
+                  components={{
+                    a({ href, children, ...props }) {
+                      const safeHref = sanitizeMarkdownUrl(href ?? '#');
+                      const isExternal =
+                        safeHref.startsWith('http://') || safeHref.startsWith('https://');
                       return (
-                        <code
-                          className="px-1.5 py-0.5 rounded-md bg-indigo-50 dark:bg-violet-950/60 border border-indigo-200/70 dark:border-violet-500/25 text-indigo-700 dark:text-teal-300 text-[0.85em] font-mono"
+                        <a
+                          href={safeHref}
+                          target={isExternal ? '_blank' : undefined}
+                          rel={isExternal ? 'noopener noreferrer' : undefined}
                           {...props}
                         >
                           {children}
-                        </code>
+                        </a>
                       );
-                    }
-
-                    return (
-                      <div className="my-4 w-full min-w-0 rounded-2xl overflow-hidden border border-slate-200 dark:border-white/12 bg-[#070B18]">
-                        <div className="flex items-center justify-between px-3.5 sm:px-4 py-2 bg-[#0E152C] border-b border-white/8">
-                          <span className="text-[11px] font-mono text-teal-300 uppercase tracking-wide">
-                            {match?.[1] || 'código'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyCode(codeStr)}
-                            className="inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-white py-1 px-2.5 rounded-lg hover:bg-white/8 transition-colors"
-                          >
-                            {copiedCode === codeStr ? (
-                              <>
-                                <Check className="w-3.5 h-3.5 text-teal-400" />
-                                <span className="text-teal-300">Copiado</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="w-3.5 h-3.5" />
-                                <span>Copiar</span>
-                              </>
-                            )}
-                          </button>
+                    },
+                    table({ children }) {
+                      return (
+                        <div className="my-4 w-full overflow-x-auto rounded-2xl border border-slate-200 dark:border-white/12 bg-slate-50/70 dark:bg-[#0B1228]">
+                          <table className="w-full min-w-[460px] sm:min-w-full border-collapse text-left text-xs sm:text-sm tabular-nums">
+                            {children}
+                          </table>
                         </div>
-                        <pre className="p-3.5 sm:p-4 overflow-x-auto text-xs sm:text-[13.5px] leading-relaxed text-slate-200 font-mono">
-                          <code>{codeStr}</code>
-                        </pre>
-                      </div>
-                    );
-                  },
-                }}
-              >
-                {seg.text}
-              </ReactMarkdown>
+                      );
+                    },
+                    code({ className, children, ...props }) {
+                      const match = /language-(\w+)/.exec(className || '');
+                      const codeStr = String(children).replace(/\n$/, '');
+                      const isBlock = Boolean(match) || codeStr.includes('\n');
+
+                      if (!isBlock) {
+                        return (
+                          <code
+                            className="px-1.5 py-0.5 rounded-md bg-indigo-50 dark:bg-violet-950/60 border border-indigo-200/70 dark:border-violet-500/25 text-indigo-700 dark:text-teal-300 text-[0.85em] font-mono"
+                            {...props}
+                          >
+                            {children}
+                          </code>
+                        );
+                      }
+
+                      return (
+                        <div className="my-4 w-full min-w-0 rounded-2xl overflow-hidden border border-slate-200 dark:border-white/12 bg-[#070B18]">
+                          <div className="flex items-center justify-between px-3.5 sm:px-4 py-2 bg-[#0E152C] border-b border-white/8">
+                            <span className="text-[11px] font-mono text-teal-300 uppercase tracking-wide">
+                              {match?.[1] || 'código'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCode(codeStr)}
+                              className="inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-white py-1 px-2.5 rounded-lg hover:bg-white/8 transition-colors"
+                            >
+                              {copiedCode === codeStr ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-teal-400" />
+                                  <span className="text-teal-300">Copiado</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>Copiar</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <pre className="p-3.5 sm:p-4 overflow-x-auto text-xs sm:text-[13.5px] leading-relaxed text-slate-200 font-mono">
+                            <code>{codeStr}</code>
+                          </pre>
+                        </div>
+                      );
+                    },
+                  }}
+                >
+                  {preprocessMarkdownAndMath(seg.text, isStreaming)}
+                </ReactMarkdown>
+              </MarkdownErrorBoundary>
             </div>
           )
         )}

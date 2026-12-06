@@ -11,8 +11,9 @@ export async function getOrCreateUser(
   try {
     const safeEmail = (email || 'utilizador@luc.ai').slice(0, 320);
     const safeName = (displayName || safeEmail.split('@')[0] || 'Utilizador').slice(0, 100);
+    const supportedLangs = new Set(['pt', 'en', 'es', 'fr', 'zh', 'de', 'it', 'ja']);
     const safeLang =
-      preferredLanguage === 'en' || preferredLanguage === 'es' || preferredLanguage === 'fr'
+      preferredLanguage && supportedLangs.has(preferredLanguage)
         ? preferredLanguage
         : 'pt';
 

@@ -11,7 +11,15 @@ export type CategoryId =
   | 'ebooks'
   | 'studies';
 
-export type PreferredLanguage = 'pt' | 'en' | 'es' | 'fr';
+export type PreferredLanguage =
+  | 'pt'
+  | 'en'
+  | 'es'
+  | 'fr'
+  | 'zh'
+  | 'de'
+  | 'it'
+  | 'ja';
 export type ResponseLanguage = 'auto' | PreferredLanguage;
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type ResponseStyle = 'balanced' | 'concise' | 'detailed';
@@ -244,6 +252,7 @@ export type AiImageResolution = 'standard' | '1K' | '2K' | '4K';
 
 export type AiImageStyleId =
   | 'photorealistic'
+  | 'professional'
   | 'cinematic'
   | 'portrait'
   | 'digital-art'
@@ -262,6 +271,7 @@ export interface AiImageStyleOption {
 
 export const AI_IMAGE_STYLES: AiImageStyleOption[] = [
   { id: 'photorealistic', label: 'Realista / Foto', hint: 'Luz natural, texturas reais e detalhe fotográfico' },
+  { id: 'professional', label: 'Profissional', hint: 'Estúdio comercial, produto, corporativo e editorial' },
   { id: 'cinematic', label: 'Cinematográfico', hint: 'Enquadramento fílmico, profundidade e drama de luz' },
   { id: 'portrait', label: 'Retrato Natural', hint: 'Pele natural, bokeh suave e ótica 85mm' },
   { id: 'digital-art', label: 'Arte Digital', hint: 'Conceitual, cores ricas e acabamento editorial' },
@@ -347,11 +357,26 @@ export interface AiImageMessageMeta {
   createdAt: number;
 }
 
+export interface OpenAiImageAccountStatus {
+  configured: boolean;
+  checkedAt: number;
+  checkSucceeded: boolean;
+  checkError?: string;
+  gptImage26Available: boolean;
+  gptImage26Models: string[];
+  availableGptImageModels: string[];
+  allImageModels: string[];
+  preferredModel: string | null;
+  supportsImageEditing: boolean;
+}
+
 export interface AiImageUsageQuota {
   hourlyUsed: number;
   hourlyLimit: number;
   dailyUsed: number;
   dailyLimit: number;
+  dailyCostUnitsUsed?: number;
+  dailyCostBudgetUnits?: number;
   resetAt: number;
 }
 
@@ -388,15 +413,97 @@ export const AI_VIDEO_RESOLUTIONS: Array<{
   { id: '1080p', label: 'Full HD (1080p)', shortLabel: '1080p' },
 ];
 
+export type VideoJobStatus =
+  | 'waiting'
+  | 'queued'
+  | 'preparing'
+  | 'generating'
+  | 'processing'
+  | 'saving'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export const VIDEO_JOB_STAGE_LABELS: Record<VideoJobStatus, string> = {
+  waiting: 'Aguardando',
+  queued: 'Na fila',
+  preparing: 'A preparar',
+  generating: 'A gerar vídeo',
+  processing: 'A processar',
+  saving: 'A guardar',
+  completed: 'Concluído',
+  failed: 'Falhou',
+  cancelled: 'Cancelado',
+};
+
+export type CanonicalVideoStatus =
+  | 'queued'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface VideoProviderCapabilities {
+  id: string;
+  label: string;
+  modelId: string;
+  configured: boolean;
+  supportsTextToVideo: boolean;
+  supportsImageToVideo: boolean;
+  supportedAspectRatios: AiVideoAspectRatio[];
+  supportedDurations: AiVideoDuration[];
+  supportedResolutions: AiVideoResolution[];
+  supportsCancel: boolean;
+  supportsProgress: boolean;
+  note?: string;
+}
+
+export interface VideoJobInfo {
+  jobId: string;
+  userId: string;
+  conversationId?: string | null;
+  idempotencyKey?: string | null;
+  provider?: string;
+  prompt: string;
+  aspectRatio: AiVideoAspectRatio;
+  duration: AiVideoDuration;
+  resolution: AiVideoResolution;
+  hasReferenceImage: boolean;
+  status: VideoJobStatus;
+  canonicalState?: CanonicalVideoStatus;
+  stageLabel: string;
+  progress: number | null;
+  externalInteractionId?: string | null;
+  modelUsed: string;
+  mimeType: string;
+  sizeBytes?: number | null;
+  storageProvider?: string | null;
+  storagePath?: string | null;
+  downloadUrl?: string | null;
+  downloadPath?: string;
+  estimatedCostUnits?: number;
+  errorCode?: string | null;
+  error?: string | null;
+  retryCount: number;
+  canCancel: boolean;
+  canRetry: boolean;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number | null;
+}
+
 export interface AiVideoMessageMeta {
   videoId: string;
   prompt: string;
   aspectRatio: AiVideoAspectRatio;
   duration: AiVideoDuration;
   resolution: AiVideoResolution;
+  provider?: string;
   modelUsed: string;
   hasReferenceImage: boolean;
   mimeType: string;
+  storagePath?: string;
+  downloadUrl?: string;
   createdAt: number;
 }
 
@@ -408,11 +515,14 @@ export interface GeneratedAiVideoRecord {
   aspectRatio: AiVideoAspectRatio;
   duration: AiVideoDuration;
   resolution: AiVideoResolution;
+  provider?: string;
   modelUsed: string;
   hasReferenceImage: boolean;
   mimeType: string;
   sizeBytes: number;
-  videoBlob: Blob;
+  videoBlob?: Blob;
+  storagePath?: string;
+  downloadUrl?: string;
   createdAt: number;
 }
 
@@ -421,6 +531,8 @@ export interface AiVideoUsageQuota {
   hourlyLimit: number;
   dailyUsed: number;
   dailyLimit: number;
+  dailyCostUnitsUsed?: number;
+  dailyCostBudgetUnits?: number;
   resetAt: number;
 }
 

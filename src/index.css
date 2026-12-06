@@ -234,9 +234,10 @@ html[data-reduce-motion='true'] *::after {
   width: 100%;
   max-width: none;
   font-size: clamp(0.95rem, 0.92rem + 0.16vw, 1.03125rem);
-  line-height: 1.72;
+  line-height: 1.74;
   color: var(--luc-prose);
-  word-break: break-word;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .luc-prose > *:first-child {
@@ -248,8 +249,8 @@ html[data-reduce-motion='true'] *::after {
 }
 
 .luc-prose p {
-  margin-top: 0.7rem;
-  margin-bottom: 0.7rem;
+  margin-top: 0.85rem;
+  margin-bottom: 0.85rem;
 }
 
 .luc-prose p:first-child {
@@ -267,10 +268,17 @@ html[data-reduce-motion='true'] *::after {
   font-family: var(--font-display);
   font-weight: 650;
   color: var(--luc-prose-heading);
-  margin-top: 1.45rem;
-  margin-bottom: 0.6rem;
-  line-height: 1.32;
+  margin-top: 1.65rem;
+  margin-bottom: 0.72rem;
+  line-height: 1.34;
   letter-spacing: -0.015em;
+}
+
+.luc-prose h1 + *,
+.luc-prose h2 + *,
+.luc-prose h3 + *,
+.luc-prose h4 + * {
+  margin-top: 0.45rem;
 }
 
 .luc-prose h1:first-child,
@@ -282,13 +290,13 @@ html[data-reduce-motion='true'] *::after {
 
 .luc-prose h1 {
   font-size: 1.375rem;
-  padding-bottom: 0.4rem;
+  padding-bottom: 0.42rem;
   border-bottom: 1px solid var(--luc-border);
 }
 
 .luc-prose h2 {
   font-size: 1.1875rem;
-  padding-bottom: 0.3rem;
+  padding-bottom: 0.32rem;
   border-bottom: 1px solid var(--luc-border);
 }
 
@@ -302,9 +310,9 @@ html[data-reduce-motion='true'] *::after {
 
 .luc-prose ul,
 .luc-prose ol {
-  margin-top: 0.65rem;
-  margin-bottom: 0.85rem;
-  padding-left: 1.5rem;
+  margin-top: 0.7rem;
+  margin-bottom: 0.95rem;
+  padding-left: 1.45rem;
 }
 
 .luc-prose ul {
@@ -316,8 +324,13 @@ html[data-reduce-motion='true'] *::after {
 }
 
 .luc-prose li {
-  margin-top: 0.38rem;
-  margin-bottom: 0.38rem;
+  margin-top: 0.42rem;
+  margin-bottom: 0.42rem;
+}
+
+.luc-prose li > p {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
 }
 
 .luc-prose li > ul,
@@ -343,7 +356,7 @@ html[data-reduce-motion='true'] *::after {
 }
 
 .luc-prose blockquote {
-  margin: 1rem 0;
+  margin: 1.05rem 0;
   padding: 0.85rem 1.1rem;
   background-color: var(--luc-prose-quote-bg);
   border: 1px solid var(--luc-prose-quote-border);
@@ -389,5 +402,61 @@ html[data-reduce-motion='true'] *::after {
 
 .luc-prose hr {
   border-color: var(--luc-border);
-  margin: 1.35rem 0;
+  margin: 1.4rem 0;
 }
+
+/* KaTeX Math & Scientific Formula Presentation */
+.luc-prose .katex {
+  font-size: 1.04em;
+  line-height: 1.25;
+  text-indent: 0;
+  color: var(--luc-prose-heading);
+}
+
+.luc-prose .katex-display {
+  margin: 1rem 0;
+  padding: 0.85rem 1.05rem;
+  border-radius: 0.875rem;
+  background-color: var(--luc-surface-2);
+  border: 1px solid var(--luc-border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+  text-align: center;
+}
+
+.luc-prose .katex-display > .katex {
+  display: inline-block;
+  min-width: min-content;
+  white-space: nowrap;
+  font-size: 1.08em;
+}
+
+@media (max-width: 640px) {
+  .luc-prose .katex-display {
+    margin: 0.85rem 0;
+    padding: 0.72rem 0.8rem;
+  }
+
+  .luc-prose .katex-display > .katex {
+    font-size: 0.98em;
+  }
+}
+
+.luc-prose sub,
+.luc-prose sup {
+  font-size: 0.76em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+.luc-prose sup {
+  top: -0.42em;
+}
+
+.luc-prose sub {
+  bottom: -0.22em;
+}
+

@@ -239,6 +239,7 @@ export function slugifyVideoFilename(prompt: string): string {
 }
 
 export function downloadGeneratedVideo(record: GeneratedAiVideoRecord): void {
+  if (!record.videoBlob) return;
   const url = URL.createObjectURL(record.videoBlob);
   const link = document.createElement('a');
   link.href = url;
@@ -252,6 +253,9 @@ export function downloadGeneratedVideo(record: GeneratedAiVideoRecord): void {
 export async function shareGeneratedVideo(
   record: GeneratedAiVideoRecord
 ): Promise<'shared' | 'downloaded'> {
+  if (!record.videoBlob) {
+    throw new Error('VIDEO_BLOB_UNAVAILABLE');
+  }
   const filename = slugifyVideoFilename(record.prompt);
   const file = new File([record.videoBlob], filename, {
     type: record.mimeType || 'video/mp4',

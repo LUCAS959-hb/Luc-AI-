@@ -18,6 +18,7 @@ import {
   type AiImageResolution,
   type AiImageStyleId,
   type AiImageUsageQuota,
+  type OpenAiImageAccountStatus,
 } from '../types/luc';
 
 export interface ReferenceImageDraft {
@@ -47,6 +48,7 @@ interface AiImageStudioPanelProps {
   availableProviders?: string[];
   provider?: string;
   onChangeProvider?: (provider: string) => void;
+  openAiStatus?: OpenAiImageAccountStatus | null;
   referenceImage: ReferenceImageDraft | null;
   onPickReferenceFile: (file: File) => void;
   onRemoveReferenceImage: () => void;
@@ -62,8 +64,9 @@ interface AiImageStudioPanelProps {
 
 const PROVIDER_LABELS: Record<string, string> = {
   auto: 'Automático',
+  openai: 'OpenAI GPT Image',
   gemini: 'Gemini IA',
-  'dall-e-3': 'DALL-E 3',
+  'dall-e-3': 'OpenAI DALL-E 3',
   'stable-diffusion': 'Stable Diffusion',
 };
 
@@ -87,6 +90,7 @@ export function AiImageStudioPanel({
   availableProviders = ['gemini'],
   provider = 'auto',
   onChangeProvider,
+  openAiStatus = null,
   referenceImage,
   onPickReferenceFile,
   onRemoveReferenceImage,
@@ -100,6 +104,14 @@ export function AiImageStudioPanel({
   onClose,
 }: AiImageStudioPanelProps) {
   const refFileInput = useRef<HTMLInputElement | null>(null);
+
+  const openAiSubtitle = openAiStatus?.configured
+    ? openAiStatus.gptImage26Available
+      ? `OpenAI ativo: ${openAiStatus.preferredModel || 'GPT Image 2.6'} · Geração e edição disponíveis`
+      : openAiStatus.preferredModel
+        ? `OpenAI ativo (${openAiStatus.preferredModel})${openAiStatus.supportsImageEditing ? ' · Geração e edição' : ''}`
+        : 'OpenAI configurado · A validar modelos disponíveis'
+    : null;
 
   const canSubmit =
     prompt.trim().length >= 3 &&
@@ -128,7 +140,9 @@ export function AiImageStudioPanel({
               Estúdio de Imagens IA
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Prioridade fotorrealista · Escolha estilo, formato, resolução e detalhes
+              {openAiSubtitle && (provider === 'openai' || provider === 'auto')
+                ? openAiSubtitle
+                : 'Realista, artístico, 3D e profissional · Escolha estilo, formato, resolução e edição'}
             </p>
           </div>
         </div>
