@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -15,9 +15,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { auth } from '../lib/firebase';
 import {
   downloadGeneratedImage,
   getAiImageBatchById,
+  resolveImageBlob,
   shareGeneratedImage,
   subscribeAiImageHistory,
 } from '../lib/imageHistoryStore';
@@ -80,6 +82,61 @@ export function GeneratedImagesCard({
   const [downloadedId, setDownloadedId] = useState<string | null>(null);
   const [sharedId, setSharedId] = useState<string | null>(null);
   const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({});
+  const [fallbackSrcMap, setFallbackSrcMap] = useState<Record<string, string>>({});
+  const fallbackAttemptedRef = useRef<Set<string>>(new Set());
+  const fallbackUrlsCleanupRef = useRef<string[]>([]);
+
+  const getBearerToken = useCallback(async (forceRefresh = false): Promise<string | null> => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return null;
+    try {
+      return await currentUser.getIdToken(forceRefresh);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const urlsRef = fallbackUrlsCleanupRef;
+    return () => {
+      for (const objUrl of urlsRef.current) {
+        URL.revokeObjectURL(objUrl);
+      }
+      urlsRef.current = [];
+    };
+  }, []);
+
+  const attemptAuthenticatedBlobFallback = useCallback(
+    (item: GeneratedAiImageItem) => {
+      if (item.base64Data) return;
+      if (!item.url || !item.url.startsWith('/api/')) {
+        setFailedUrls((prev) => ({ ...prev, [item.id]: true }));
+        return;
+      }
+      if (fallbackAttemptedRef.current.has(item.id)) {
+        setFailedUrls((prev) => ({ ...prev, [item.id]: true }));
+        return;
+      }
+      fallbackAttemptedRef.current.add(item.id);
+
+      void resolveImageBlob(item, getBearerToken)
+        .then((blob) => {
+          const objectUrl = URL.createObjectURL(blob);
+          fallbackUrlsCleanupRef.current.push(objectUrl);
+          setFallbackSrcMap((prev) => ({ ...prev, [item.id]: objectUrl }));
+          setFailedUrls((prev) => {
+            if (!prev[item.id]) return prev;
+            const next = { ...prev };
+            delete next[item.id];
+            return next;
+          });
+        })
+        .catch(() => {
+          setFailedUrls((prev) => ({ ...prev, [item.id]: true }));
+        });
+    },
+    [getBearerToken]
+  );
 
   useEffect(() => {
     if (directBatch) {
@@ -187,7 +244,11 @@ export function GeneratedImagesCard({
 
   const handleDownload = async (item: GeneratedAiImageItem) => {
     try {
-      await downloadGeneratedImage(item, effectivePrompt || 'luc-ai-imagem');
+      await downloadGeneratedImage(
+        item,
+        effectivePrompt || 'luc-ai-imagem',
+        getBearerToken
+      );
       setDownloadedId(item.id);
       window.setTimeout(() => setDownloadedId((prev) => (prev === item.id ? null : prev)), 1800);
     } catch {
@@ -197,7 +258,11 @@ export function GeneratedImagesCard({
 
   const handleShare = async (item: GeneratedAiImageItem) => {
     try {
-      await shareGeneratedImage(item, effectivePrompt || 'Imagem gerada no LUC AI');
+      await shareGeneratedImage(
+        item,
+        effectivePrompt || 'Imagem gerada no LUC AI',
+        getBearerToken
+      );
       setSharedId(item.id);
       window.setTimeout(() => setSharedId((prev) => (prev === item.id ? null : prev)), 1800);
     } catch {
@@ -313,7 +378,7 @@ export function GeneratedImagesCard({
         {/* Generated Images Grid */}
         <div className={`p-3 sm:p-4 grid ${gridColsClass} gap-3 sm:gap-4 bg-[#050814]`}>
           {displayImages.map((item, idx) => {
-            const imgSrc = getImageSrc(item);
+            const imgSrc = fallbackSrcMap[item.id] || getImageSrc(item);
             const isDownloaded = downloadedId === item.id;
             const isShared = sharedId === item.id;
 
@@ -337,11 +402,7 @@ export function GeneratedImagesCard({
                   <img
                     src={imgSrc}
                     alt={`${effectivePrompt} (#${idx + 1})`}
-                    onError={() => {
-                      if (!item.base64Data) {
-                        setFailedUrls((prev) => ({ ...prev, [item.id]: true }));
-                      }
-                    }}
+                    onError={() => attemptAuthenticatedBlobFallback(item)}
                     className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                   />
                   <span className="absolute top-2 right-2 w-7 h-7 rounded-lg bg-black/55 backdrop-blur-xs border border-white/15 text-white/90 flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
@@ -511,8 +572,9 @@ export function GeneratedImagesCard({
             )}
 
             <img
-              src={getImageSrc(activeImage)}
+              src={fallbackSrcMap[activeImage.id] || getImageSrc(activeImage)}
               alt={effectivePrompt}
+              onError={() => attemptAuthenticatedBlobFallback(activeImage)}
               style={{
                 transform: `scale(${zoom})`,
                 transformOrigin: 'center center',

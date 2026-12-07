@@ -32,6 +32,7 @@ import {
 } from './src/db/videoJobs.ts';
 import {
   createImageJobRecord,
+  deleteImageJobForUser,
   findImageJobByIdempotencyKey,
   findImageJobStorageByImageId,
   getUserImageQuotaStatsFromDb,
@@ -125,6 +126,10 @@ const userImageQuotaMap = new Map<string, UserImageQuotaBucket>();
 const userVideoQuotaMap = new Map<string, UserImageQuotaBucket>();
 const inFlightImageRequests = new Map<string, number>();
 const inFlightVideoRequests = new Map<string, number>();
+const inFlightVideoRetryLocks = new Set<string>();
+const inFlightChatRequests = new Map<string, number>();
+const completedChatRequests = new Map<string, number>();
+const userChatTailMap = new Map<string, Promise<void>>();
 
 interface StoredImageMeta {
   id: string;
@@ -485,7 +490,117 @@ function buildSystemInstruction(
   return parts.join('\n\n');
 }
 
+function extractUpstreamHttpStatus(err: unknown): number | null {
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.status === 'number' && Number.isFinite(rec.status)) return rec.status;
+    if (typeof rec.code === 'number' && Number.isFinite(rec.code)) return rec.code;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = /\b(400|401|402|403|404|408|422|429|500|502|503|504)\b/.exec(msg);
+  return match ? Number(match[1]) : null;
+}
+
+function extractRetryAfterSec(err: unknown): number | undefined {
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as Record<string, unknown>;
+    const headers = rec.headers as Record<string, unknown> | undefined;
+    const raw = headers?.['retry-after'] ?? headers?.['Retry-After'] ?? rec.retryAfterSeconds;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return Math.min(3600, Math.ceil(raw));
+    }
+    if (typeof raw === 'string') {
+      const parsed = Number.parseInt(raw.trim(), 10);
+      if (Number.isFinite(parsed) && parsed > 0) return Math.min(3600, parsed);
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const m = /retry\s+in\s+(\d+(?:\.\d+)?)s/i.exec(msg);
+  return m ? Math.min(3600, Math.max(1, Math.ceil(Number(m[1])))) : undefined;
+}
+
+function isTransientUpstreamError(err: unknown): boolean {
+  const status = extractUpstreamHttpStatus(err);
+  if (status !== null && [408, 429, 500, 502, 503, 504].includes(status)) {
+    return true;
+  }
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('eai_again') ||
+    lower.includes('socket hang up') ||
+    lower.includes('fetch failed') ||
+    lower.includes('temporarily unavailable')
+  );
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function acquireUserChatSlot(
+  uid: string,
+  signal?: AbortSignal
+): Promise<() => void> {
+  const previous = userChatTailMap.get(uid) ?? Promise.resolve();
+  let releaseCurrent!: () => void;
+  const currentGate = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chained = previous.then(() => currentGate);
+  userChatTailMap.set(uid, chained);
+
+  try {
+    if (signal) {
+      await Promise.race([
+        previous,
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          signal.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+        }),
+      ]);
+    } else {
+      await previous;
+    }
+  } catch (err) {
+    releaseCurrent();
+    if (userChatTailMap.get(uid) === chained) {
+      userChatTailMap.delete(uid);
+    }
+    throw err;
+  }
+
+  return () => {
+    releaseCurrent();
+    if (userChatTailMap.get(uid) === chained) {
+      userChatTailMap.delete(uid);
+    }
+  };
+}
+
 function isQuotaError(err: unknown): boolean {
+  const status = extractUpstreamHttpStatus(err);
+  if (status === 429) return true;
   const rawMessage = err instanceof Error ? err.message : String(err);
   const lower = rawMessage.toLowerCase();
   return (
@@ -496,6 +611,16 @@ function isQuotaError(err: unknown): boolean {
     lower.includes('too many requests') ||
     lower.includes('quota')
   );
+}
+
+function sanitizeSafeErrorHint(rawMessage: string): string {
+  return rawMessage
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[API_KEY]')
+    .replace(/sk-[0-9A-Za-z_-]{16,}/g, '[API_KEY]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
 }
 
 function mapGeminiErrorMessage(
@@ -509,58 +634,92 @@ function mapGeminiErrorMessage(
 } {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const lower = rawMessage.toLowerCase();
+  const httpStatus = extractUpstreamHttpStatus(err);
+  const retryAfterSeconds = extractRetryAfterSec(err);
 
-  if (lower.includes('permission_denied') || lower.includes('api_key_invalid') || lower.includes('api key')) {
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    lower.includes('permission_denied') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key')
+  ) {
     return {
       status: 503,
       errorCode: 'auth',
       message:
         preferredLanguage === 'en'
-          ? 'The AI service is undergoing temporary configuration maintenance. Please try again shortly.'
-          : 'O serviço de inteligência artificial está em ajuste técnico temporário. Tenta novamente dentro de instantes.',
+          ? `The AI service key or permissions need verification (${httpStatus ? `HTTP ${httpStatus}` : 'auth'}). Check Settings > Secrets.`
+          : `A chave ou permissões do serviço de IA precisam de verificação (${httpStatus ? `HTTP ${httpStatus}` : 'auth'}). Verifica Settings > Secrets.`,
     };
   }
   if (isQuotaError(err)) {
+    const waitSec = retryAfterSeconds ?? 45;
     return {
       status: 429,
       errorCode: 'quota',
-      retryAfterSeconds: 60,
+      retryAfterSeconds: waitSec,
       message:
         preferredLanguage === 'en'
-          ? 'We are receiving many requests right now and have temporarily reached our usage limit. Do not worry! Everything will be available again as soon as the service recovers. Thank you for your patience.'
+          ? `API rate/quota limit reached (HTTP 429). Please retry in ~${waitSec}s.`
           : preferredLanguage === 'es'
-            ? 'Estamos recibiendo muchas solicitudes en este momento y alcanzamos temporalmente nuestro límite de uso. ¡No te preocupes! Todas las funciones volverán a estar disponibles en cuanto el servicio se recupere. Gracias por tu comprensión.'
+            ? `Límite temporal de solicitudes alcanzado (HTTP 429). Intenta nuevamente en ~${waitSec}s.`
             : preferredLanguage === 'fr'
-              ? 'Nous recevons beaucoup de demandes en ce moment et avons temporairement atteint notre limite d’utilisation. Ne vous inquiétez pas ! Toutes les fonctionnalités seront de nouveau disponibles dès que le service sera rétabli. Merci pour votre compréhension.'
-              : 'Estamos a receber muitas solicitações neste momento e atingimos temporariamente o nosso limite de utilização. Não te preocupes! As nossas funcionalidades estarão disponíveis novamente assim que o serviço recuperar. Obrigado pela tua compreensão.',
+              ? `Limite temporaire de requêtes atteinte (HTTP 429). Réessayez dans ~${waitSec}s.`
+              : `Limite temporário de pedidos da API atingido (HTTP 429). Tenta novamente em ~${waitSec}s.`,
     };
   }
-  if (lower.includes('timeout') || lower.includes('abort')) {
+  if (httpStatus === 400 || lower.includes('invalid_argument')) {
+    const hint = sanitizeSafeErrorHint(rawMessage);
     return {
-      status: 503,
-      errorCode: 'timeout',
-      retryAfterSeconds: 10,
+      status: 400,
+      errorCode: 'server',
       message:
         preferredLanguage === 'en'
-          ? 'We are taking a brief technical pause. LUC AI will be back shortly to continue helping you!'
-          : 'Estamos a fazer uma pequena pausa técnica. O LUC AI estará de volta em breve para continuar a ajudar-te!',
+          ? `Invalid request payload (HTTP 400): ${hint}`
+          : `Pedido inválido enviado ao modelo (HTTP 400): ${hint}`,
     };
   }
-  if (lower.includes('not_found') || lower.includes('404')) {
+  if (lower.includes('timeout') || lower.includes('abort') || httpStatus === 408 || httpStatus === 504) {
+    return {
+      status: 504,
+      errorCode: 'timeout',
+      retryAfterSeconds: 8,
+      message:
+        preferredLanguage === 'en'
+          ? 'The AI model timed out before completing the response. Please try again.'
+          : 'O modelo de IA excedeu o tempo de resposta (${httpStatus ? `HTTP ${httpStatus}` : "timeout"}). Tenta novamente.'.replace('${httpStatus ? `HTTP ${httpStatus}` : "timeout"}', httpStatus ? `HTTP ${httpStatus}` : 'timeout'),
+    };
+  }
+  if (lower.includes('not_found') || httpStatus === 404) {
     return {
       status: 503,
       errorCode: 'server',
       message:
-        'Estamos a fazer uma pequena pausa técnica de atualização. Tenta novamente dentro de instantes.',
+        preferredLanguage === 'en'
+          ? 'The selected AI model endpoint returned HTTP 404 (unavailable). Try again shortly.'
+          : 'O modelo de IA solicitado devolveu HTTP 404 (indisponível). Tenta novamente dentro de instantes.',
     };
   }
+  if (httpStatus === 502 || httpStatus === 503 || isTransientUpstreamError(err)) {
+    return {
+      status: 503,
+      errorCode: 'server',
+      retryAfterSeconds: 10,
+      message:
+        preferredLanguage === 'en'
+          ? `Temporary upstream service interruption (${httpStatus ? `HTTP ${httpStatus}` : 'network'}). Please retry shortly.`
+          : `Interrupção temporária na comunicação com o modelo (${httpStatus ? `HTTP ${httpStatus}` : 'rede'}). Podes tentar novamente.`,
+    };
+  }
+  const safeDetail = sanitizeSafeErrorHint(rawMessage);
   return {
-    status: 500,
+    status: httpStatus && httpStatus >= 400 ? httpStatus : 500,
     errorCode: 'server',
     message:
       preferredLanguage === 'en'
-        ? 'We experienced a brief temporary pause while processing your request. Please try again in a moment.'
-        : 'Ocorreu uma instabilidade temporária ao processar o pedido. Podes tentar novamente dentro de instantes.',
+        ? `Could not complete request${safeDetail ? ` (${safeDetail})` : ''}. Please try again.`
+        : `Não foi possível concluir o pedido${safeDetail ? ` (${safeDetail})` : ''}. Podes tentar novamente.`,
   };
 }
 
@@ -850,13 +1009,13 @@ function buildPhotorealisticImagePrompt(
 
   const styleGuide = styleInstructions[style] ?? styleInstructions.photorealistic;
   const referenceDirective = hasReferenceImage
-    ? 'Use the attached reference photograph directly as visual foundation. Respectfully transform or adapt the scene exactly according to the user request while maintaining natural proportions, realistic lighting continuity, and coherent photographic details.'
+    ? 'Use the attached reference photograph directly as visual foundation. Transform or adapt the scene strictly according to the user request while maintaining natural proportions, realistic lighting continuity, and coherent photographic details.'
     : '';
   const variationCues = [
     '',
-    'Alternative subtle camera angle and balanced natural composition.',
-    'Distinct lighting mood and fresh framing perspective while staying faithful to the core subject.',
-    'Unique close-detail compositional framing and natural environmental atmosphere.',
+    'Subtle camera angle variation while preserving the exact same subject, gender, age, clothing, colors, objects, action, and setting.',
+    'Slightly adjusted framing distance while keeping every requested subject attribute, garment, object, pose, and environment identical.',
+    'Minor compositional framing shift while strictly maintaining all specified subject details, attire, props, action, and background.',
   ];
   const variationNote =
     totalCount > 1 && variationIndex > 0
@@ -864,12 +1023,13 @@ function buildPhotorealisticImagePrompt(
       : '';
 
   return [
-    `Subject & request: ${userPrompt}`,
-    promptDetails ? `Additional artistic & technical details: ${promptDetails}` : '',
-    `Visual style & quality: ${styleGuide}`,
+    `Primary literal directive (MUST follow every single detail with strict fidelity): ${userPrompt}`,
+    'Fidelity rules: Depict exactly the requested person(s) or subject(s) including gender, age, appearance, exact clothing and colors, specific objects, pose/action, quantities, and exact setting/background. Do NOT omit, alter, substitute, or invent unrequested people, garments, objects, or scenery.',
+    promptDetails ? `Additional photographic/visual details (without changing the core subject): ${promptDetails}` : '',
+    `Visual style & rendering quality: ${styleGuide}`,
     referenceDirective,
     variationNote,
-    'High fidelity, coherent anatomy and geometry, zero watermarks, zero embedded promotional text.',
+    'High resolution, sharp focus, coherent anatomy and geometry, zero watermarks, zero embedded promotional text.',
   ]
     .filter(Boolean)
     .join(' ');
@@ -1779,34 +1939,200 @@ async function startServer() {
     const authUser = await verifyAuthorizedUserWithUid(req, res);
     if (!authUser) return;
     try {
-      const rows = await listUserImageJobs(authUser.uid, 30);
+      const rows = await listUserImageJobs(authUser.uid, 60);
       res.json({
-        jobs: rows.map((row) => ({
-          batchId: row.batchId,
-          conversationId: row.conversationId,
-          prompt: row.prompt,
-          promptDetails: row.promptDetails,
-          style: row.style,
-          aspectRatio: row.aspectRatio,
-          resolution: row.resolution,
-          requestedCount: row.requestedCount,
-          generatedCount: row.generatedCount,
-          provider: row.provider,
-          modelUsed: row.modelUsed,
-          hasReferenceImage: row.hasReferenceImage,
-          status: row.status,
-          estimatedCostUnits: row.estimatedCostUnits,
-          storageProvider: row.storageProvider,
-          imageUrls: row.imageUrlsJson ? (JSON.parse(row.imageUrlsJson) as string[]) : [],
-          errorCode: row.errorCode,
-          error: row.errorMessage,
-          createdAt: row.createdAt.getTime(),
-          completedAt: row.completedAt ? row.completedAt.getTime() : null,
-        })),
+        jobs: rows.map((row) => {
+          let metaItems: Array<{
+            id: string;
+            mimeType?: string;
+            storageProvider?: string;
+            storageBucket?: string | null;
+            storagePath?: string;
+          }> = [];
+          if (row.imagesMetaJson) {
+            try {
+              const parsed = JSON.parse(row.imagesMetaJson);
+              if (Array.isArray(parsed)) metaItems = parsed;
+            } catch {
+              // Ignore malformed JSON
+            }
+          }
+
+          let rawSavedUrls: string[] = [];
+          if (row.imageUrlsJson) {
+            try {
+              const parsed = JSON.parse(row.imageUrlsJson);
+              if (Array.isArray(parsed)) rawSavedUrls = parsed.filter((u): u is string => typeof u === 'string');
+            } catch {
+              // Ignore malformed JSON
+            }
+          }
+
+          const freshImages =
+            metaItems.length > 0
+              ? metaItems.map((it, idx) => ({
+                  id: it.id,
+                  index: idx,
+                  mimeType: it.mimeType || 'image/png',
+                  base64Data: '',
+                  url: buildSignedImageUrl(it.id, authUser.uid),
+                }))
+              : rawSavedUrls.map((rawUrl, idx) => {
+                  const m = /\/api\/ai-images\/file\/([a-zA-Z0-9_-]{4,80})/.exec(rawUrl);
+                  const imageId = m?.[1] || `${row.batchId}_${idx}`;
+                  return {
+                    id: imageId,
+                    index: idx,
+                    mimeType: 'image/png',
+                    base64Data: '',
+                    url: m?.[1] ? buildSignedImageUrl(m[1], authUser.uid) : rawUrl,
+                  };
+                });
+
+          const freshUrls = freshImages.map((img) => img.url);
+
+          return {
+            batchId: row.batchId,
+            conversationId: row.conversationId,
+            prompt: row.prompt,
+            promptDetails: row.promptDetails,
+            style: row.style,
+            aspectRatio: row.aspectRatio,
+            resolution: row.resolution,
+            requestedCount: row.requestedCount,
+            generatedCount: row.generatedCount,
+            provider: row.provider,
+            modelUsed: row.modelUsed,
+            hasReferenceImage: row.hasReferenceImage,
+            status: row.status,
+            estimatedCostUnits: row.estimatedCostUnits,
+            storageProvider: row.storageProvider,
+            imageUrls: freshUrls,
+            images: freshImages,
+            errorCode: row.errorCode,
+            error: row.errorMessage,
+            createdAt: row.createdAt.getTime(),
+            completedAt: row.completedAt ? row.completedAt.getTime() : null,
+          };
+        }),
       });
     } catch (err) {
       console.error('[LUC AI Image History Error]', err);
       res.status(500).json({ error: 'Erro ao carregar histórico de imagens.' });
+    }
+  });
+
+  app.delete('/api/ai-images/:batchId', async (req: Request, res: Response) => {
+    const authUser = await verifyAuthorizedUserWithUid(req, res);
+    if (!authUser) return;
+
+    const batchId = String(req.params.batchId ?? '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(batchId)) {
+      res.status(400).json({ error: 'Identificador de lote inválido.' });
+      return;
+    }
+
+    try {
+      const deletedRow = await deleteImageJobForUser(batchId, authUser.uid).catch((err) => {
+        console.warn('[LUC AI Image DB Delete Notice]', err instanceof Error ? err.message : err);
+        return null;
+      });
+
+      const storagePaths = new Set<string>();
+      const imageIds = new Set<string>();
+      const targetBuckets = new Set<string>();
+
+      if (configuredStorageBucket) {
+        targetBuckets.add(configuredStorageBucket);
+      }
+      if (deletedRow?.storageBucket) {
+        targetBuckets.add(deletedRow.storageBucket);
+      }
+
+      if (deletedRow?.imagesMetaJson) {
+        try {
+          const items = JSON.parse(deletedRow.imagesMetaJson) as Array<{
+            id?: string;
+            storagePath?: string;
+            storageBucket?: string | null;
+          }>;
+          for (const it of items) {
+            if (it?.id) imageIds.add(it.id);
+            if (it?.storagePath) storagePaths.add(it.storagePath);
+            if (it?.storageBucket) targetBuckets.add(it.storageBucket);
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
+
+      if (deletedRow?.storagePathsJson) {
+        try {
+          const paths = JSON.parse(deletedRow.storagePathsJson) as string[];
+          for (const p of paths) {
+            if (typeof p === 'string' && p.trim()) storagePaths.add(p.trim());
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
+
+      // Remove from Firebase Cloud Storage (scoped strictly to user's own uid/batchId or verified row)
+      for (const bucketName of targetBuckets) {
+        try {
+          const bucket = adminStorage.bucket(bucketName);
+          for (const sp of storagePaths) {
+            if (sp.includes('/')) {
+              await bucket.file(sp).delete({ ignoreNotFound: true }).catch(() => {});
+            }
+          }
+          await bucket
+            .deleteFiles({
+              prefix: `images/${authUser.uid}/${batchId}/`,
+              force: true,
+            })
+            .catch(() => {});
+        } catch (storageErr) {
+          console.warn(
+            '[LUC AI Image Storage Delete Warning]',
+            storageErr instanceof Error ? storageErr.message : storageErr
+          );
+        }
+      }
+
+      // Remove confined local disk cache and in-memory metadata
+      for (const [key, meta] of storedImageMetaMap.entries()) {
+        if (meta.uid === authUser.uid && (meta.batchId === batchId || imageIds.has(meta.id))) {
+          storedImageMetaMap.delete(key);
+          imageIds.add(meta.id);
+          try {
+            fs.rmSync(resolveConfinedImagePath(meta.fileName), { force: true });
+            fs.rmSync(resolveConfinedImagePath(`${meta.id}.json`), { force: true });
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+
+      for (const id of imageIds) {
+        for (const ext of ['png', 'jpg', 'webp']) {
+          try {
+            fs.rmSync(resolveConfinedImagePath(`${id}.${ext}`), { force: true });
+          } catch {
+            // Ignore
+          }
+        }
+        try {
+          fs.rmSync(resolveConfinedImagePath(`${id}.json`), { force: true });
+        } catch {
+          // Ignore
+        }
+      }
+
+      res.json({ ok: true, batchId, deleted: Boolean(deletedRow) });
+    } catch (err) {
+      console.error('[LUC AI Image Delete Error]', err);
+      res.status(500).json({ error: 'Erro ao eliminar a imagem do servidor.' });
     }
   });
 
@@ -1838,8 +2164,11 @@ async function startServer() {
             createdAt: dbMatch.row.createdAt.getTime(),
           };
         }
-      } catch {
-        // Ignore DB lookup errors
+      } catch (dbErr) {
+        console.warn(
+          '[LUC AI Image DB Lookup Notice]',
+          dbErr instanceof Error ? dbErr.message : dbErr
+        );
       }
     }
 
@@ -1874,17 +2203,41 @@ async function startServer() {
       const filePath = resolveConfinedImagePath(meta.fileName);
       if (fs.existsSync(filePath)) {
         data = fs.readFileSync(filePath);
-      } else if (
-        meta.storageProvider === 'firebase-storage' &&
-        meta.storagePath &&
-        (meta.storageBucket || configuredStorageBucket)
-      ) {
-        const bucket = adminStorage.bucket(meta.storageBucket || configuredStorageBucket);
-        const file = bucket.file(meta.storagePath);
-        const [exists] = await file.exists();
-        if (exists) {
-          const [downloaded] = await file.download();
-          data = downloaded;
+      } else if (meta.storageBucket || configuredStorageBucket) {
+        const bucketName = meta.storageBucket || configuredStorageBucket;
+        const candidatePaths = Array.from(
+          new Set(
+            [
+              meta.storagePath && meta.storagePath.includes('/') ? meta.storagePath : null,
+              meta.batchId ? `images/${meta.uid}/${meta.batchId}/${meta.fileName}` : null,
+            ].filter((p): p is string => Boolean(p))
+          )
+        );
+        for (const candidatePath of candidatePaths) {
+          try {
+            const bucket = adminStorage.bucket(bucketName);
+            const file = bucket.file(candidatePath);
+            const [exists] = await file.exists();
+            if (exists) {
+              const [downloaded] = await file.download();
+              data = downloaded;
+              // Warm local disk & meta cache cleanly for subsequent fast reads
+              try {
+                fs.mkdirSync(MEDIA_IMAGES_DIR, { recursive: true });
+                fs.writeFileSync(filePath, downloaded);
+                storedImageMetaMap.set(imageId, meta);
+                fs.writeFileSync(resolveConfinedImagePath(`${imageId}.json`), JSON.stringify(meta));
+              } catch {
+                // Non-blocking warm-cache write
+              }
+              break;
+            }
+          } catch (storageErr) {
+            console.warn(
+              '[LUC AI Image Storage Download Warning]',
+              storageErr instanceof Error ? storageErr.message : storageErr
+            );
+          }
         }
       }
 
@@ -1950,7 +2303,8 @@ async function startServer() {
           `Atua como diretor de fotografia e artista visual do LUC AI.`,
           `A partir do pedido base: "${prompt}"`,
           `Estilo escolhido: ${style} | Formato: ${aspectRatio}`,
-          `Escreve em ${langName} uma linha curta e rica de detalhes complementares (iluminação, câmara/lente, texturas materiais, profundidade, atmosfera e cores), entre 15 e 40 palavras, SEM repetir o pedido original, SEM aspas nem markdown.`,
+          `Escreve em ${langName} uma linha curta e fiel de detalhes visuais complementares (iluminação, câmara/lente, texturas materiais, nitidez e profundidade), entre 15 e 35 palavras.`,
+          `REGRA OBRIGATÓRIA: NÃO alteres nem inventes pessoas, género, idade, roupa, cores, objetos, ações ou local do pedido original. Apenas enriquece a qualidade visual sem aspas nem markdown.`,
         ].join('\n'),
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
@@ -2378,6 +2732,7 @@ async function startServer() {
             model: modelName,
             contents: { parts },
             config: {
+              responseModalities: [Modality.IMAGE],
               imageConfig: {
                 aspectRatio,
                 ...(modelName === AI_IMAGE_HQ_MODEL ? { imageSize: hqSize } : {}),
@@ -2417,15 +2772,30 @@ async function startServer() {
         };
 
         const chosenGeminiModel = highQuality ? AI_IMAGE_HQ_MODEL : AI_IMAGE_PRIMARY_MODEL;
+        const callWithTransientRetry = async (modelName: string) => {
+          for (let attempt = 0; attempt <= 1; attempt += 1) {
+            try {
+              return await callModel(modelName);
+            } catch (err) {
+              if (attempt === 0 && isTransientUpstreamError(err)) {
+                const waitMs = Math.min(2500, (extractRetryAfterSec(err) ?? 1) * 1000);
+                await sleepAbortable(waitMs);
+                continue;
+              }
+              throw err;
+            }
+          }
+          throw new Error('IMAGE_GEMINI_RETRY_EXHAUSTED');
+        };
         try {
-          return await callModel(chosenGeminiModel);
+          return await callWithTransientRetry(chosenGeminiModel);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (
             (msg.includes('404') || msg.includes('NOT_FOUND')) &&
             chosenGeminiModel !== AI_IMAGE_PRIMARY_MODEL
           ) {
-            return await callModel(AI_IMAGE_PRIMARY_MODEL);
+            return await callWithTransientRetry(AI_IMAGE_PRIMARY_MODEL);
           }
           throw err;
         }
@@ -2472,6 +2842,7 @@ async function startServer() {
             requestedProvider === 'auto' &&
             (mappedErr.errorCode === 'billing' ||
               mappedErr.errorCode === 'quota' ||
+              mappedErr.errorCode === 'validation' ||
               mappedErr.errorCode === 'server')
           ) {
             if (geminiKey) {
@@ -2843,7 +3214,39 @@ async function startServer() {
       }
     }
 
-    // 2. Concurrent duplicate-request lock
+    // 2. Reuse matching active video job created recently to prevent duplicate upstream jobs
+    try {
+      const recentJobs = await listSerializedVideoJobsForUser(
+        authUser.uid,
+        conversationId ?? undefined
+      );
+      const activeMatch = recentJobs.find(
+        (j) =>
+          ['waiting', 'queued', 'preparing', 'generating', 'processing', 'saving'].includes(
+            j.status
+          ) &&
+          j.prompt === prompt &&
+          j.aspectRatio === aspectRatio &&
+          j.duration === duration &&
+          j.resolution === resolution &&
+          j.provider === requestedProvider &&
+          j.hasReferenceImage === Boolean(refImage) &&
+          Date.now() - j.createdAt < 60_000
+      );
+      if (activeMatch) {
+        res.status(200).json({
+          ...activeMatch,
+          deduplicated: true,
+          stage: activeMatch.stageLabel,
+          usage: await getEffectiveVideoQuotaStatus(authUser.uid),
+        });
+        return;
+      }
+    } catch {
+      // Non-blocking check
+    }
+
+    // 3. Concurrent duplicate-request lock
     const dedupeFingerprint = idempotencyKey
       ? `${authUser.uid}::vid::${idempotencyKey}`
       : `${authUser.uid}::vid::${crypto
@@ -2969,7 +3372,7 @@ async function startServer() {
       res.json({
         ...serialized,
         stage: serialized.stageLabel,
-        usage: getUserVideoQuotaStatus(authUser.uid),
+        usage: await getEffectiveVideoQuotaStatus(authUser.uid),
       });
     } catch (err) {
       console.error('[LUC AI Video Status Error]', err);
@@ -2995,7 +3398,17 @@ async function startServer() {
     const body = req.body as { preferredLanguage?: unknown } | undefined;
     const preferredLanguage =
       typeof body?.preferredLanguage === 'string' ? body.preferredLanguage : undefined;
+    const retryLockKey = `${authUser.uid}::${jobId}`;
 
+    if (inFlightVideoRetryLocks.has(retryLockKey)) {
+      res.status(409).json({
+        errorCode: 'duplicate',
+        error: 'Retoma desta tarefa de vídeo já está em curso.',
+      });
+      return;
+    }
+
+    inFlightVideoRetryLocks.add(retryLockKey);
     try {
       const existing = await getVideoJobByIdForUser(jobId, authUser.uid);
       if (!existing) {
@@ -3004,7 +3417,7 @@ async function startServer() {
       }
 
       if (!existing.externalInteractionId) {
-        const usage = getUserVideoQuotaStatus(authUser.uid);
+        const usage = await getEffectiveVideoQuotaStatus(authUser.uid);
         if (usage.hourlyUsed >= usage.hourlyLimit || usage.dailyUsed >= usage.dailyLimit) {
           res.status(429).json({
             errorCode: 'quota',
@@ -3038,11 +3451,13 @@ async function startServer() {
       res.status(202).json({
         ...result.job,
         stage: result.job.stageLabel,
-        usage: getUserVideoQuotaStatus(authUser.uid),
+        usage: await getEffectiveVideoQuotaStatus(authUser.uid),
       });
     } catch (err) {
       console.error('[LUC AI Video Retry Error]', err);
       res.status(500).json({ error: 'Não foi possível retomar a geração do vídeo.' });
+    } finally {
+      inFlightVideoRetryLocks.delete(retryLockKey);
     }
   });
 
@@ -3561,7 +3976,8 @@ async function startServer() {
   });
 
   app.post('/api/chat', async (req: Request, res: Response) => {
-    if (!(await verifyAuthorizedUser(req, res))) return;
+    const authUser = await verifyAuthorizedUserWithUid(req, res);
+    if (!authUser) return;
 
     const apiKey = getConfiguredApiKey();
     if (!apiKey) {
@@ -3575,6 +3991,7 @@ async function startServer() {
 
     const body = req.body as {
       messages?: unknown;
+      clientRequestId?: unknown;
       categoryId?: unknown;
       preferredLanguage?: unknown;
       responseLanguage?: unknown;
@@ -3587,6 +4004,36 @@ async function startServer() {
     if (!Array.isArray(body?.messages) || body.messages.length === 0) {
       res.status(400).json({ error: 'Envia pelo menos uma mensagem válida.' });
       return;
+    }
+
+    const clientRequestId =
+      typeof body?.clientRequestId === 'string' && body.clientRequestId.trim()
+        ? body.clientRequestId.trim().slice(0, 128)
+        : null;
+
+    const chatDedupeKey = clientRequestId ? `${authUser.uid}::${clientRequestId}` : null;
+    if (chatDedupeKey) {
+      const now = Date.now();
+      for (const [k, expiresAt] of completedChatRequests.entries()) {
+        if (expiresAt <= now) completedChatRequests.delete(k);
+      }
+      const existingFlight = inFlightChatRequests.get(chatDedupeKey);
+      if (existingFlight && now - existingFlight < TOTAL_CHAT_DEADLINE_MS + 10_000) {
+        res.status(409).json({
+          errorCode: 'duplicate',
+          error: 'Esta mensagem já está a ser processada neste momento.',
+        });
+        return;
+      }
+      const completedExpiry = completedChatRequests.get(chatDedupeKey);
+      if (completedExpiry && completedExpiry > now) {
+        res.status(409).json({
+          errorCode: 'duplicate',
+          error: 'Este pedido já foi processado recentemente.',
+        });
+        return;
+      }
+      inFlightChatRequests.set(chatDedupeKey, now);
     }
 
     const rawSlice = body.messages.slice(-MAX_CONTEXT_MESSAGES);
@@ -3611,6 +4058,7 @@ async function startServer() {
     }
 
     if (sanitizedMessages.length === 0) {
+      if (chatDedupeKey) inFlightChatRequests.delete(chatDedupeKey);
       res.status(400).json({ error: 'Nenhuma mensagem válida encontrada.' });
       return;
     }
@@ -3713,12 +4161,22 @@ async function startServer() {
 
     let clientAborted = false;
     let activeModelAbort: AbortController | null = null;
+    const queueAbort = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded && !res.writableFinished) {
         clientAborted = true;
+        queueAbort.abort();
         activeModelAbort?.abort();
       }
     });
+
+    const releaseChatSlot = await acquireUserChatSlot(authUser.uid, queueAbort.signal).catch(
+      () => null
+    );
+    if (!releaseChatSlot || clientAborted || res.writableEnded) {
+      if (chatDedupeKey) inFlightChatRequests.delete(chatDedupeKey);
+      return;
+    }
 
     const writeSse = (payload: string) => {
       if (clientAborted || res.writableEnded) return;
@@ -3903,51 +4361,82 @@ async function startServer() {
           i === 0 && modelsToTry.length > 1
             ? FIRST_CHUNK_TIMEOUT_MS
             : FALLBACK_FIRST_CHUNK_TIMEOUT_MS;
-        try {
-          usedModel = candidate.model;
-          result = await streamWithModel(
-            candidate.model,
-            candidate.thinkingLevel,
-            firstChunkLimit
-          );
-          if (!result.fullText.trim()) {
-            throw new Error(`Resposta vazia do modelo ${candidate.model}.`);
-          }
-          lastErr = null;
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (isQuotaError(err)) {
-            const rawErr = err instanceof Error ? err.message : String(err);
-            const isDailyRpd =
-              rawErr.includes('RequestsPerDay') ||
-              rawErr.includes('free_tier_requests') ||
-              rawErr.includes('Please retry in');
-            if (candidate.model === PRIMARY_GEMINI_MODEL) {
-              primaryQuotaBlockedUntil = Date.now() + (isDailyRpd ? 30 * 60 * 1000 : 90_000);
-            } else if (candidate.model === FALLBACK_GEMINI_MODEL) {
-              fastLiteQuotaBlockedUntil = Date.now() + (isDailyRpd ? 15 * 60 * 1000 : 45_000);
+
+        let candidateSucceeded = false;
+        for (let attempt = 0; attempt <= 1; attempt += 1) {
+          try {
+            usedModel = candidate.model;
+            result = await streamWithModel(
+              candidate.model,
+              candidate.thinkingLevel,
+              firstChunkLimit
+            );
+            if (!result.fullText.trim()) {
+              throw new Error(`Resposta vazia do modelo ${candidate.model}.`);
             }
+            lastErr = null;
+            candidateSucceeded = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+            const retryAfterSec = extractRetryAfterSec(err);
+            if (
+              attempt === 0 &&
+              !clientAborted &&
+              !emittedAnyChunk &&
+              isTransientUpstreamError(err) &&
+              deadlineAt - performance.now() >= 4500 &&
+              (!retryAfterSec || retryAfterSec <= 3)
+            ) {
+              const jitterMs = 600 + Math.round(Math.random() * 450);
+              const waitMs = Math.min(1800, (retryAfterSec ?? 0) * 1000 || jitterMs);
+              writeSse(
+                `data: ${JSON.stringify({
+                  status: 'processing',
+                  model: candidate.model,
+                })}\n\n`
+              );
+              await sleepAbortable(waitMs, queueAbort.signal).catch(() => {});
+              continue;
+            }
+            break;
           }
-          if (
-            i + 1 < modelsToTry.length &&
-            !clientAborted &&
-            !emittedAnyChunk &&
-            deadlineAt - performance.now() >= 2000
-          ) {
-            console.info(
-              `[LUC AI Chat] Switching from ${candidate.model} to ${modelsToTry[i + 1].model}`
-            );
-            writeSse(
-              `data: ${JSON.stringify({
-                status: 'processing',
-                model: modelsToTry[i + 1].model,
-              })}\n\n`
-            );
-            continue;
-          }
-          throw err;
         }
+
+        if (candidateSucceeded) {
+          break;
+        }
+
+        if (lastErr && isQuotaError(lastErr)) {
+          const rawErr = lastErr instanceof Error ? lastErr.message : String(lastErr);
+          const isDailyRpd =
+            rawErr.includes('RequestsPerDay') ||
+            rawErr.includes('free_tier_requests') ||
+            rawErr.includes('Please retry in');
+          if (candidate.model === PRIMARY_GEMINI_MODEL) {
+            primaryQuotaBlockedUntil = Date.now() + (isDailyRpd ? 30 * 60 * 1000 : 90_000);
+          } else if (candidate.model === FALLBACK_GEMINI_MODEL) {
+            fastLiteQuotaBlockedUntil = Date.now() + (isDailyRpd ? 15 * 60 * 1000 : 45_000);
+          }
+        }
+        if (
+          i + 1 < modelsToTry.length &&
+          !clientAborted &&
+          !emittedAnyChunk &&
+          deadlineAt - performance.now() >= 2000
+        ) {
+          console.info(
+            `[LUC AI Chat] Switching from ${candidate.model} to ${modelsToTry[i + 1].model}`
+          );
+          writeSse(
+            `data: ${JSON.stringify({
+              status: 'processing',
+              model: modelsToTry[i + 1].model,
+            })}\n\n`
+          );
+          continue;
+        }
+        throw lastErr;
       }
 
       if (lastErr) {
@@ -3965,6 +4454,9 @@ async function startServer() {
           );
         } else {
           const isIncomplete = Boolean(result.incompleteReason);
+          if (chatDedupeKey && !isIncomplete) {
+            completedChatRequests.set(chatDedupeKey, Date.now() + 30_000);
+          }
           console.info(
             `[LUC AI Chat Timing] model=${usedModel} lang=${targetLanguage} ttft=${result.ttftMs ?? totalMs}ms total=${totalMs}ms msgs=${sanitizedMessages.length}${isIncomplete ? ' incomplete=true' : ''}`
           );
@@ -3997,6 +4489,9 @@ async function startServer() {
         })}\n\n`
       );
       res.end();
+    } finally {
+      if (chatDedupeKey) inFlightChatRequests.delete(chatDedupeKey);
+      releaseChatSlot();
     }
   });
 

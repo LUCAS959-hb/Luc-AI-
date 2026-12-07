@@ -3,6 +3,7 @@
   "appId": "1:574669440036:web:a12635a4b3ec85612884b1",
   "apiKey": "AIzaSyDFhFs2tEqxp86K-79jXUq_ujUPw3nl1H0",
   "authDomain": "exemplary-dynamics-hhl8x.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-24c7e81f-b451-4191-9bc5-721c547b62cf",
   "storageBucket": "exemplary-dynamics-hhl8x.firebasestorage.app",
   "messagingSenderId": "574669440036",
   "measurementId": "",

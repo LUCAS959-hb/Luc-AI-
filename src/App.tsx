@@ -19,6 +19,7 @@ import {
   markFirestoreQuotaExceeded,
   subscribeUserProfile,
 } from './lib/firestoreService';
+import { useConnectivityStatus } from './lib/offlineConnectivity';
 import type { UserProfile } from './types/luc';
 
 export default function App() {
@@ -27,9 +28,10 @@ export default function App() {
   const [emailVerified, setEmailVerified] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const previousUidRef = useRef<string | null>(null);
+  const { isOnline } = useConnectivityStatus();
 
   useEffect(() => {
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    if (isOnline) {
       void testFirestoreConnection();
     }
 
@@ -54,7 +56,7 @@ export default function App() {
     if (!user || !emailVerified) return;
 
     let active = true;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (!isOnline) {
       void pauseFirestoreNetwork('offline');
     } else {
       void warmAuthToken(user).then((tokenOk) => {
@@ -88,7 +90,7 @@ export default function App() {
       active = false;
       unsubProfile();
     };
-  }, [user, emailVerified]);
+  }, [user, emailVerified, isOnline]);
 
   const handleRecheckVerification = async () => {
     if (!auth.currentUser) return;
@@ -129,10 +131,5 @@ export default function App() {
     );
   }
 
-  return (
-    <>
-      <ChatWorkspace key={user.uid} user={user} profile={profile} />
-      <OfflineIndicator />
-    </>
-  );
+  return <ChatWorkspace key={user.uid} user={user} profile={profile} />;
 }

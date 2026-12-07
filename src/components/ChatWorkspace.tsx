@@ -9,6 +9,7 @@ import {
   AudioLines,
   CloudOff,
   Compass,
+  Cpu,
   Download,
   FileDown,
   FileText,
@@ -36,6 +37,8 @@ import {
   User as UserIcon,
   Volume2,
   VolumeX,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { getCategoryMeta } from '../data/categories';
@@ -60,6 +63,7 @@ import {
   subscribeFirestoreStatus,
   subscribeLatestMessages,
   subscribeUserGeneratedImages,
+  syncPendingOfflineData,
   toggleConversationArchived,
   toggleConversationPinned,
   updateUserPreferences,
@@ -67,9 +71,21 @@ import {
 import { getUiStrings } from '../lib/i18n';
 import {
   clearUserAiImageHistory,
+  deleteAiImageBatch,
   resolveImageBlob,
   saveAiImageBatch,
 } from '../lib/imageHistoryStore';
+import {
+  LOCAL_AI_MODELS,
+  parseOfflineLocalAiTag,
+  tagOfflineLocalAiResponse,
+} from '../lib/localAiModels';
+import {
+  generateLocalOfflineResponse,
+  getLocalAiSnapshot,
+  subscribeLocalAiStatus,
+  verifyLocalModelCacheIntegrity,
+} from '../lib/localAiService';
 import {
   clearUserPrivateCache,
   compareChatMessagesChronologically,
@@ -83,6 +99,28 @@ import {
   setCachedMessages,
 } from '../lib/localCache';
 import { detectChatMediaIntent } from '../lib/mediaIntent';
+import {
+  isLikelyNetworkDisconnectError,
+  reportNetworkFailure,
+  reportNetworkSuccess,
+  useConnectivityStatus,
+} from '../lib/offlineConnectivity';
+import {
+  consumeOfflineQuestion,
+  ensureOfflineSessionStarted,
+  getOfflineRemainingQuestions,
+  isOfflineQuestionLimitReached,
+  loadOfflineSessionState,
+  MAX_OFFLINE_QUESTIONS,
+  resetOfflineSessionOnReconnect,
+  subscribeOfflineSession,
+} from '../lib/offlineSessionStore';
+import {
+  clearUserOfflineSyncQueue,
+  getPendingOfflineSnapshotSync,
+  listPendingOfflineMutations,
+  subscribeOfflineSyncQueue,
+} from '../lib/offlineSyncQueue';
 import {
   convertMarkdownResponseToPdfDoc,
   generatePdfBlob,
@@ -142,6 +180,7 @@ import { ConfirmSignOutModal } from './ConfirmSignOutModal';
 import { InstallAppModal } from './InstallAppModal';
 import { LucLogo } from './LucLogo';
 import { MessageBubble } from './MessageBubble';
+import { OfflineModelModal } from './OfflineModelModal';
 import { PdfPreviewModal } from './PdfPreviewModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SettingsModal, type SettingsTabId } from './SettingsModal';
@@ -204,7 +243,8 @@ function serializeVisualMessage(visual: GeneratedVisual): string {
 }
 
 function compactClientHistoryContent(content: string): string {
-  const withoutVisuals = content
+  const { body } = parseOfflineLocalAiTag(content);
+  const withoutVisuals = body
     .replace(/```luc-ai-image[\s\S]*?```/gi, '[Imagens geradas com IA anteriormente]')
     .replace(/```luc-ai-video[\s\S]*?```/gi, '[Vídeo gerado com IA anteriormente]')
     .replace(/```luc-image[\s\S]*?```/gi, '[Ilustração educativa gerada anteriormente]')
@@ -438,6 +478,18 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
   const [syncRetryNonce, setSyncRetryNonce] = useState(0);
 
+  // Offline Mode connectivity, 5-question session quota, local model status & sync queue
+  const { isOnline } = useConnectivityStatus();
+  const [offlineSession, setOfflineSession] = useState(() => loadOfflineSessionState(user.uid));
+  const [localAiStatus, setLocalAiStatus] = useState(() => getLocalAiSnapshot());
+  const [pendingSyncCount, setPendingSyncCount] = useState(
+    () => getPendingOfflineSnapshotSync(user.uid).pendingCount
+  );
+  const [isSyncingOffline, setIsSyncingOffline] = useState(false);
+  const [offlineSyncBanner, setOfflineSyncBanner] = useState<string | null>(null);
+  const [offlineModalOpen, setOfflineModalOpen] = useState(false);
+  const prevIsOnlineRef = useRef(isOnline);
+
   const [inputText, setInputText] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
@@ -503,6 +555,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   const [generatingAiImages, setGeneratingAiImages] = useState(false);
   const [aiImageElapsedSec, setAiImageElapsedSec] = useState(0);
   const [cloudImageRecords, setCloudImageRecords] = useState<FirestoreGeneratedImageRecord[]>([]);
+  const [sqlImageRecords, setSqlImageRecords] = useState<FirestoreGeneratedImageRecord[]>([]);
 
   const [videoMode, setVideoMode] = useState(false);
   const [aiVideoAspect, setAiVideoAspect] = useState<AiVideoAspectRatio>('16:9');
@@ -530,6 +583,11 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   const completedVideoSavedSetRef = useRef<Set<string>>(new Set());
   const activeImageIdempRef = useRef<{ signature: string; key: string } | null>(null);
   const activeVideoIdempRef = useRef<{ signature: string; key: string } | null>(null);
+  const imageSubmitLockRef = useRef(false);
+  const videoSubmitLockRef = useRef(false);
+  const videoRetryLockRef = useRef(false);
+  const sendDispatchLockRef = useRef(false);
+  const deletedImageBatchIdsRef = useRef<Set<string>>(new Set());
 
   const [generatingVisual, setGeneratingVisual] = useState(false);
   const [generatingPdf, setGeneratingPdf] = useState(false);
@@ -664,6 +722,90 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       }
     });
   }, []);
+
+  // Subscribe to offline session state, local AI status, and offline sync queue
+  useEffect(() => {
+    setOfflineSession(loadOfflineSessionState(user.uid));
+    void verifyLocalModelCacheIntegrity();
+    void listPendingOfflineMutations(user.uid).then((items) => {
+      setPendingSyncCount(items.length);
+    });
+
+    const unsubSession = subscribeOfflineSession((changedUid) => {
+      if (changedUid === user.uid) {
+        setOfflineSession(loadOfflineSessionState(user.uid));
+      }
+    });
+    const unsubAi = subscribeLocalAiStatus(() => {
+      setLocalAiStatus(getLocalAiSnapshot());
+    });
+    const unsubQueue = subscribeOfflineSyncQueue((changedUid) => {
+      if (changedUid === user.uid) {
+        setPendingSyncCount(getPendingOfflineSnapshotSync(user.uid).pendingCount);
+      }
+    });
+
+    return () => {
+      unsubSession();
+      unsubAi();
+      unsubQueue();
+    };
+  }, [user.uid]);
+
+  const runPendingSync = useCallback(async () => {
+    setIsSyncingOffline(true);
+    try {
+      const res = await syncPendingOfflineData(user.uid);
+      setPendingSyncCount(res.remainingCount);
+      if (res.syncedCount > 0) {
+        setOfflineSyncBanner(
+          `Ligação restabelecida: ${res.syncedCount} ${
+            res.syncedCount === 1 ? 'alteração sincronizada' : 'alterações sincronizadas'
+          } com a nuvem.`
+        );
+        setSyncRetryNonce((n) => n + 1);
+      }
+    } finally {
+      setIsSyncingOffline(false);
+    }
+  }, [user.uid]);
+
+  useEffect(() => {
+    const wasOnline = prevIsOnlineRef.current;
+    prevIsOnlineRef.current = isOnline;
+
+    if (!isOnline) {
+      ensureOfflineSessionStarted(user.uid);
+      setHealthExplicitlyMissingKey(false);
+      setImageMode(false);
+      setVideoMode(false);
+      return;
+    }
+
+    const returnedOnline = !wasOnline && isOnline;
+    if (returnedOnline) {
+      resetOfflineSessionOnReconnect(user.uid);
+      setChatError((prev) =>
+        prev && (prev.includes('offline') || prev.includes('Offline') || prev.includes('Ligação à Internet perdida'))
+          ? null
+          : prev
+      );
+      void checkHealth(0);
+      setSyncRetryNonce((n) => n + 1);
+    }
+
+    if (returnedOnline || getPendingOfflineSnapshotSync(user.uid).pendingCount > 0) {
+      void runPendingSync();
+    }
+  }, [isOnline, user.uid, runPendingSync]);
+
+  useEffect(() => {
+    if (!offlineSyncBanner) return;
+    const timer = window.setTimeout(() => {
+      setOfflineSyncBanner(null);
+    }, 6500);
+    return () => window.clearTimeout(timer);
+  }, [offlineSyncBanner]);
 
   // Keep bottom composer pinned above virtual keyboards on Android & iOS
   useEffect(() => {
@@ -1049,13 +1191,74 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     };
   }, []);
 
-  // Lazy-load Firestore generated-images listener only when Gallery or Library is opened
+  const mergedCloudImageRecords = useMemo(() => {
+    const map = new Map<string, FirestoreGeneratedImageRecord>();
+    for (const rec of cloudImageRecords) {
+      if (!rec?.id || deletedImageBatchIdsRef.current.has(rec.id)) continue;
+      map.set(rec.id, rec);
+    }
+    for (const sqlRec of sqlImageRecords) {
+      if (!sqlRec?.id || deletedImageBatchIdsRef.current.has(sqlRec.id)) continue;
+      const existing = map.get(sqlRec.id);
+      if (!existing) {
+        map.set(sqlRec.id, sqlRec);
+      } else {
+        // Prefer freshly signed Cloud SQL URLs so cross-device images always load after restarts
+        map.set(sqlRec.id, {
+          ...existing,
+          ...sqlRec,
+          imageUrls:
+            sqlRec.imageUrls && sqlRec.imageUrls.length > 0
+              ? sqlRec.imageUrls
+              : existing.imageUrls,
+          createdAt: sqlRec.createdAt ?? existing.createdAt,
+        });
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
+    );
+  }, [cloudImageRecords, sqlImageRecords]);
+
+  const handleDeleteGeneratedImageBatch = useCallback(
+    async (batchId: string) => {
+      if (!batchId || !user.uid) return;
+      deletedImageBatchIdsRef.current.add(batchId);
+      setCloudImageRecords((prev) => prev.filter((item) => item.id !== batchId));
+      setSqlImageRecords((prev) => prev.filter((item) => item.id !== batchId));
+
+      void deleteAiImageBatch(user.uid, batchId);
+      void deleteGeneratedImageReference(user.uid, batchId);
+
+      try {
+        let token = await getWarmIdToken(false);
+        let res = await fetch(`/api/ai-images/${encodeURIComponent(batchId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401) {
+          token = await getWarmIdToken(true);
+          res = await fetch(`/api/ai-images/${encodeURIComponent(batchId)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        }
+      } catch {
+        // Offline or transient network error; local & Firestore deletion already applied
+      }
+    },
+    [user.uid]
+  );
+
+  // Lazy-load Firestore generated-images listener when Gallery or Library is opened
   useEffect(() => {
     if (!imagesGalleryOpen && !libraryOpen) return;
     const unsub = subscribeUserGeneratedImages(
       user.uid,
       (records) => {
-        setCloudImageRecords(records);
+        setCloudImageRecords(
+          records.filter((r) => !deletedImageBatchIdsRef.current.has(r.id))
+        );
       },
       () => {
         // Non-blocking fallback
@@ -1063,6 +1266,88 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     );
     return () => unsub();
   }, [user.uid, imagesGalleryOpen, libraryOpen, syncRetryNonce]);
+
+  // Load persistent Cloud SQL image history across devices on login and gallery open
+  useEffect(() => {
+    if (!user.uid || !isOnline) return;
+    let cancelled = false;
+    const loadHistory = async () => {
+      try {
+        let token = await getWarmIdToken(false);
+        let res = await fetch('/api/ai-images/history', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401) {
+          token = await getWarmIdToken(true);
+          res = await fetch('/api/ai-images/history', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        }
+        if (!res.ok) return;
+        const payload = (await res.json()) as {
+          jobs?: Array<{
+            batchId?: string;
+            conversationId?: string | null;
+            prompt?: string;
+            style?: string;
+            aspectRatio?: string;
+            resolution?: string;
+            provider?: string | null;
+            modelUsed?: string | null;
+            hasReferenceImage?: boolean;
+            status?: string;
+            imageUrls?: string[];
+            createdAt?: number;
+          }>;
+        };
+        if (cancelled || !Array.isArray(payload.jobs)) return;
+        const normalized: FirestoreGeneratedImageRecord[] = [];
+        for (const job of payload.jobs) {
+          if (
+            !job?.batchId ||
+            job.status !== 'completed' ||
+            deletedImageBatchIdsRef.current.has(job.batchId) ||
+            !Array.isArray(job.imageUrls) ||
+            job.imageUrls.length === 0
+          ) {
+            continue;
+          }
+          normalized.push({
+            id: job.batchId,
+            userId: user.uid,
+            conversationId: job.conversationId ?? undefined,
+            prompt: job.prompt || 'Imagem gerada no LUC AI',
+            style: job.style || 'photorealistic',
+            aspectRatio:
+              job.aspectRatio === '9:16' || job.aspectRatio === '16:9'
+                ? job.aspectRatio
+                : '1:1',
+            resolution:
+              job.resolution === '1K' ||
+              job.resolution === '2K' ||
+              job.resolution === '4K' ||
+              job.resolution === 'standard'
+                ? job.resolution
+                : undefined,
+            provider: job.provider ?? undefined,
+            modelUsed: job.modelUsed || 'gemini-3.1-flash-lite-image',
+            hasReferenceImage: Boolean(job.hasReferenceImage),
+            imageUrls: job.imageUrls,
+            createdAt: makeTimestampFromMillis(Number(job.createdAt) || Date.now()),
+          });
+        }
+        if (!cancelled) {
+          setSqlImageRecords(normalized);
+        }
+      } catch {
+        // Non-blocking fallback to Firestore/IndexedDB
+      }
+    };
+    void loadHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, [user.uid, isOnline, imagesGalleryOpen, libraryOpen, syncRetryNonce]);
 
   // Paginated Firestore conversation subscription (25 per page + cached + PostgreSQL fallback)
   useEffect(() => {
@@ -1657,7 +1942,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     let base64Data = item.base64Data;
     if (!base64Data && item.url) {
       try {
-        const blob = await resolveImageBlob(item);
+        const blob = await resolveImageBlob(item, () => getWarmIdToken());
         if (blob) {
           base64Data = await readBlobAsBase64(blob);
         }
@@ -1777,12 +2062,14 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     const skipUserSave = Boolean(overrideConfig?.skipUserSave);
     const boundedPrompt = promptText.slice(0, 1000);
 
+    if (imageSubmitLockRef.current) return;
+    imageSubmitLockRef.current = true;
     const epoch = ++requestEpochRef.current;
     inFlightRef.current = true;
     userAbortedRef.current = false;
     const controller = new AbortController();
     abortControllerRef.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(new Error('timeout')), 50_000);
+    const timeoutId = window.setTimeout(() => controller.abort(new Error('timeout')), 90_000);
 
     setChatError(null);
     setLastFailedRequest(null);
@@ -2002,6 +2289,24 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         );
       }
 
+      setSqlImageRecords((prev) => {
+        const nextRec: FirestoreGeneratedImageRecord = {
+          id: batch.batchId,
+          userId: user.uid,
+          conversationId: targetConversationId,
+          prompt: batch.prompt,
+          style: batch.style,
+          aspectRatio: batch.aspectRatio,
+          resolution: batch.resolution,
+          provider: batch.provider,
+          modelUsed: batch.modelUsed,
+          hasReferenceImage: batch.hasReferenceImage,
+          imageUrls,
+          createdAt: makeTimestampFromMillis(batch.createdAt),
+        };
+        return [nextRec, ...prev.filter((item) => item.id !== batch.batchId)];
+      });
+
       if (settingsRef.current.privacy.saveCloudHistory) {
         void saveGeneratedImageReference(user.uid, {
           batchId: batch.batchId,
@@ -2049,6 +2354,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     } finally {
       window.clearTimeout(timeoutId);
       activeImageIdempRef.current = null;
+      imageSubmitLockRef.current = false;
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
@@ -2093,6 +2399,31 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       try {
         let finalJob: VideoJobInfo | null = null;
         const pollDeadline = Date.now() + 9 * 60 * 1000;
+        let consecutivePollFailures = 0;
+        const MAX_CONSECUTIVE_POLL_FAILURES = 8;
+
+        const waitForNextPoll = (delayMs: number) =>
+          new Promise<void>((resolve, reject) => {
+            let done = false;
+            const finish = (cb: () => void) => {
+              if (done) return;
+              done = true;
+              window.clearTimeout(timer);
+              window.removeEventListener('online', wakeEarly);
+              document.removeEventListener('visibilitychange', wakeOnVisible);
+              pollController.signal.removeEventListener('abort', onAbort);
+              cb();
+            };
+            const timer = window.setTimeout(() => finish(resolve), delayMs);
+            const wakeEarly = () => finish(resolve);
+            const wakeOnVisible = () => {
+              if (document.visibilityState === 'visible') finish(resolve);
+            };
+            const onAbort = () => finish(() => reject(new DOMException('Aborted', 'AbortError')));
+            window.addEventListener('online', wakeEarly, { once: true });
+            document.addEventListener('visibilitychange', wakeOnVisible);
+            pollController.signal.addEventListener('abort', onAbort, { once: true });
+          });
 
         while (true) {
           if (pollController.signal.aborted) {
@@ -2104,65 +2435,82 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             );
           }
 
-          await new Promise<void>((resolve, reject) => {
-            const timer = window.setTimeout(resolve, 2500);
-            pollController.signal.addEventListener(
-              'abort',
-              () => {
-                window.clearTimeout(timer);
-                reject(new DOMException('Aborted', 'AbortError'));
-              },
-              { once: true }
-            );
-          });
+          const delayMs =
+            consecutivePollFailures === 0
+              ? 2500
+              : Math.min(15_000, 2000 * 2 ** Math.min(3, consecutivePollFailures - 1));
+          await waitForNextPoll(delayMs);
 
-          const freshToken = await getWarmIdToken();
-          const statusRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}`, {
-            signal: pollController.signal,
-            headers: { Authorization: `Bearer ${freshToken}` },
-          });
-          const statusPayload = (await statusRes.json()) as VideoJobInfo & {
-            stage?: string;
-            usage?: AiVideoUsageQuota;
-            error?: string;
-          };
-
-          if (statusPayload.usage) {
-            setAiVideoUsage(statusPayload.usage);
-          }
-
-          if (!statusRes.ok) {
-            throw new Error(
-              statusPayload.error || 'Erro ao acompanhar o progresso do vídeo.'
-            );
-          }
-
-          const nextStatus = statusPayload.status;
-          setAiVideoJobStatus(nextStatus);
-          setAiVideoProgress(
-            typeof statusPayload.progress === 'number' ? statusPayload.progress : null
-          );
-          setAiVideoStage(statusPayload.stageLabel || statusPayload.stage || '');
-          setAiVideoCanCancel(Boolean(statusPayload.canCancel));
-
-          if (nextStatus === 'completed') {
-            finalJob = statusPayload;
-            break;
-          }
-          if (nextStatus === 'failed') {
-            const errMsg =
-              statusPayload.error ||
-              'O serviço real de geração de vídeo não conseguiu concluir este pedido.';
-            setAiVideoFailedJob({
-              jobId,
-              message: errMsg,
-              canRetry: Boolean(statusPayload.canRetry),
-              conversationId: statusPayload.conversationId ?? targetConversationId,
+          try {
+            const freshToken = await getWarmIdToken();
+            const statusRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}`, {
+              signal: pollController.signal,
+              headers: { Authorization: `Bearer ${freshToken}` },
             });
-            throw new Error(errMsg);
-          }
-          if (nextStatus === 'cancelled') {
-            throw new DOMException('Cancelled', 'AbortError');
+            const statusPayload = (await statusRes.json()) as VideoJobInfo & {
+              stage?: string;
+              usage?: AiVideoUsageQuota;
+              error?: string;
+              retryAfterSeconds?: number;
+            };
+
+            if (statusPayload.usage) {
+              setAiVideoUsage(statusPayload.usage);
+            }
+
+            if (!statusRes.ok) {
+              const isTransientHttp = [408, 429, 500, 502, 503, 504].includes(statusRes.status);
+              if (isTransientHttp && consecutivePollFailures < MAX_CONSECUTIVE_POLL_FAILURES) {
+                consecutivePollFailures += 1;
+                setAiVideoStage('A aguardar reconexão com o servidor...');
+                continue;
+              }
+              throw new Error(
+                statusPayload.error || `Erro ao acompanhar o progresso do vídeo (HTTP ${statusRes.status}).`
+              );
+            }
+
+            consecutivePollFailures = 0;
+            const nextStatus = statusPayload.status;
+            setAiVideoJobStatus(nextStatus);
+            setAiVideoProgress(
+              typeof statusPayload.progress === 'number' ? statusPayload.progress : null
+            );
+            setAiVideoStage(statusPayload.stageLabel || statusPayload.stage || '');
+            setAiVideoCanCancel(Boolean(statusPayload.canCancel));
+
+            if (nextStatus === 'completed') {
+              finalJob = statusPayload;
+              break;
+            }
+            if (nextStatus === 'failed') {
+              const errMsg =
+                statusPayload.error ||
+                'O serviço real de geração de vídeo não conseguiu concluir este pedido.';
+              setAiVideoFailedJob({
+                jobId,
+                message: errMsg,
+                canRetry: Boolean(statusPayload.canRetry),
+                conversationId: statusPayload.conversationId ?? targetConversationId,
+              });
+              throw new Error(errMsg);
+            }
+            if (nextStatus === 'cancelled') {
+              throw new DOMException('Cancelled', 'AbortError');
+            }
+          } catch (pollErr) {
+            if (pollController.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            if (
+              pollErr instanceof TypeError &&
+              consecutivePollFailures < MAX_CONSECUTIVE_POLL_FAILURES
+            ) {
+              consecutivePollFailures += 1;
+              setAiVideoStage('A aguardar ligação de rede...');
+              continue;
+            }
+            throw pollErr;
           }
         }
 
@@ -2172,17 +2520,30 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         setAiVideoStage('A guardar');
         setAiVideoCanCancel(false);
 
-        const contentToken = await getWarmIdToken();
-        const contentRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}/content`, {
-          signal: pollController.signal,
-          headers: { Authorization: `Bearer ${contentToken}` },
-        });
-        if (!contentRes.ok) {
+        let videoBlob: Blob | null = null;
+        for (let dlAttempt = 0; dlAttempt <= 1; dlAttempt += 1) {
+          const contentToken = await getWarmIdToken();
+          const contentRes = await fetch(`/api/ai-videos/${encodeURIComponent(jobId)}/content`, {
+            signal: pollController.signal,
+            headers: { Authorization: `Bearer ${contentToken}` },
+          });
+          if (contentRes.ok) {
+            videoBlob = await contentRes.blob();
+            break;
+          }
+          if (dlAttempt === 0 && [408, 429, 500, 502, 503, 504].includes(contentRes.status)) {
+            await waitForNextPoll(1500);
+            continue;
+          }
+          throw new Error(
+            `O vídeo foi concluído no servidor, mas não foi possível descarregar o ficheiro MP4 (HTTP ${contentRes.status}).`
+          );
+        }
+        if (!videoBlob) {
           throw new Error(
             'O vídeo foi concluído no servidor, mas não foi possível descarregar o ficheiro MP4.'
           );
         }
-        const videoBlob = await contentRes.blob();
         if (!videoBlob || videoBlob.size === 0) {
           throw new Error('O ficheiro MP4 descarregado está vazio.');
         }
@@ -2371,7 +2732,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   }, [user.uid, getWarmIdToken, pollVideoJobUntilTerminal]);
 
   const handleRetryAiVideoJob = async (jobIdToRetry: string) => {
-    if (!jobIdToRetry || generatingAiVideo) return;
+    if (!jobIdToRetry || generatingAiVideo || videoRetryLockRef.current) return;
+    videoRetryLockRef.current = true;
     setChatError(null);
     setAiVideoFailedJob(null);
     try {
@@ -2414,6 +2776,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         canRetry: true,
         conversationId: activeConversationIdRef.current,
       });
+    } finally {
+      videoRetryLockRef.current = false;
     }
   };
 
@@ -2427,7 +2791,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     }
   ) => {
     const promptText = (overridePrompt ?? inputText).trim();
-    if (!promptText || promptText.length < 3 || generatingAiVideo) {
+    if (!promptText || promptText.length < 3 || generatingAiVideo || videoSubmitLockRef.current) {
       if (promptText.length > 0 && promptText.length < 3) {
         setChatError('Descreve a cena e movimento do vídeo com pelo menos 3 caracteres.');
       }
@@ -2449,6 +2813,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       return;
     }
 
+    videoSubmitLockRef.current = true;
     if (studyGuideCategory) {
       setStudyGuideCategory(null);
     }
@@ -2610,6 +2975,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
           ? err.message
           : 'Erro ao gerar vídeo com IA. Tenta novamente em instantes.'
       );
+    } finally {
+      videoSubmitLockRef.current = false;
     }
   };
 
@@ -3176,13 +3543,267 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     const raw = overrideText ?? inputText;
     const trimmed = raw.trim();
     const activeAttachments = overrideText ? [] : attachments;
-    if ((!trimmed && activeAttachments.length === 0) || isGenerating || inFlightRef.current) {
+    if (
+      (!trimmed && activeAttachments.length === 0) ||
+      isGenerating ||
+      inFlightRef.current ||
+      sendDispatchLockRef.current
+    ) {
       return;
     }
+    sendDispatchLockRef.current = true;
 
-    const refImageAtt = activeAttachments.find(
-      (a) => a.kind === 'image' && a.base64Data && a.mimeType
-    );
+    try {
+      const refImageAtt = activeAttachments.find(
+        (a) => a.kind === 'image' && a.base64Data && a.mimeType
+      );
+
+    if (!isOnline) {
+      if (
+        !options?.studyLesson &&
+        !options?.skipUserSave &&
+        (options?.videoModeOverride ||
+          options?.imageModeOverride ||
+          (!overrideText && (videoMode || imageMode)) ||
+          activeAttachments.length > 0)
+      ) {
+        setChatError(
+          'A geração de imagens, vídeos ou análise de ficheiros requer ligação à Internet. No Luc AI Offline Mode podes fazer perguntas de texto ao modelo local.'
+        );
+        return;
+      }
+
+      if (!options?.studyLesson && !options?.skipUserSave && !overrideText && activeAttachments.length === 0 && Boolean(trimmed)) {
+        const intent = detectChatMediaIntent(trimmed);
+        if (intent.kind === 'video' || intent.kind === 'image' || intent.kind === 'diagram' || intent.kind === 'pdf') {
+          setChatError(
+            'A criação de imagens, vídeos, diagramas ou documentos PDF requer ligação à Internet. Faz uma pergunta de texto para usar o modelo de IA local offline.'
+          );
+          return;
+        }
+      }
+
+      const offlineSessionNow = ensureOfflineSessionStarted(user.uid);
+      if (isOfflineQuestionLimitReached(offlineSessionNow)) {
+        setChatError(
+          `Atingiste o limite de ${MAX_OFFLINE_QUESTIONS} perguntas nesta sessão offline. Assim que a ligação à Internet regressar, o modo online e a sincronização serão reativados automaticamente.`
+        );
+        return;
+      }
+
+      let modelAvailable = Boolean(getLocalAiSnapshot().downloadedModelKey);
+      if (modelAvailable) {
+        modelAvailable = await verifyLocalModelCacheIntegrity();
+      }
+      if (!modelAvailable) {
+        setChatError(
+          'Ainda não transferiste o modelo de IA local para este dispositivo. Quando tiveres ligação à Internet, abre "IA Offline" para autorizar a transferência única.'
+        );
+        setOfflineModalOpen(true);
+        return;
+      }
+
+      if (studyGuideCategory) {
+        setStudyGuideCategory(null);
+      }
+
+      const activeSpecKey = getLocalAiSnapshot().downloadedModelKey ?? 'smollm2-360m';
+      const activeModelLabel = LOCAL_AI_MODELS[activeSpecKey].shortLabel;
+      const epoch = ++requestEpochRef.current;
+      inFlightRef.current = true;
+      userAbortedRef.current = false;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      const effectiveCategoryId = options?.categoryIdOverride ?? activeCategoryId;
+      const skipUserSave = Boolean(options?.skipUserSave);
+      const boundedText = trimmed.slice(0, BLUEPRINT_LIMITS.MESSAGE_CONTENT_MAX);
+
+      if (!overrideText) {
+        setInputText('');
+        setAttachments([]);
+      }
+      setChatError(null);
+      setLastFailedRequest(null);
+      setIsGenerating(true);
+      setGeneratingVisual(false);
+      setPendingUserMessage(skipUserSave ? null : boundedText);
+      setStreamingContent('');
+
+      const targetConversationId =
+        options?.targetConvId || activeConversationId || draftConversationId;
+      const existsInLocal = Boolean(
+        targetConversationId && conversations.some((c) => c.id === targetConversationId)
+      );
+      const currentConv = conversations.find((c) => c.id === targetConversationId);
+      const baseMessages = options?.resetHistory ? [] : messages;
+      const currentCount = existsInLocal
+        ? (currentConv?.messageCount ?? baseMessages.length)
+        : 0;
+      const shouldSetTitle =
+        !existsInLocal ||
+        currentConv?.title === 'Nova conversa' ||
+        currentConv?.title === getCategoryMeta(effectiveCategoryId).title;
+      const nextTitle = shouldSetTitle
+        ? (options?.titleOverride || buildConversationTitleFromPrompt(trimmed))
+        : undefined;
+
+      userInteractedConvRef.current = true;
+      const userMsgId = skipUserSave ? null : createNewMessageId();
+      const modelMsgId = createNewMessageId();
+      setPendingUserMessageId(userMsgId);
+
+      if (!skipUserSave && userMsgId) {
+        await saveMessageToConversation({
+          uid: user.uid,
+          conversationId: targetConversationId,
+          conversationExists: existsInLocal,
+          isBrandNewConversation: !existsInLocal,
+          categoryId: effectiveCategoryId,
+          role: 'user',
+          content: boundedText,
+          currentMessageCount: currentCount,
+          titleIfNewOrFirst: nextTitle,
+          saveToCloud: settingsRef.current.privacy.saveCloudHistory,
+          messageId: userMsgId,
+        }).catch(() => null);
+      }
+
+      if (!skipUserSave && activeConversationId !== targetConversationId) {
+        skipLoadingForIdRef.current = targetConversationId;
+        activeConversationIdRef.current = targetConversationId;
+        setActiveConversationId(targetConversationId);
+        setDraftConversationId(createNewConversationId());
+      }
+
+      let offlineRafId: number | null = null;
+      let latestLocalPartial = '';
+      const flushLocalPartial = () => {
+        if (offlineRafId !== null) {
+          window.cancelAnimationFrame(offlineRafId);
+          offlineRafId = null;
+        }
+        if (
+          requestEpochRef.current === epoch &&
+          activeConversationIdRef.current === targetConversationId &&
+          latestLocalPartial.trim()
+        ) {
+          setStreamingContent(tagOfflineLocalAiResponse(activeModelLabel, latestLocalPartial));
+        }
+      };
+
+      try {
+        const lastMessage = baseMessages[baseMessages.length - 1];
+        const alreadyEndsWithUserPrompt =
+          skipUserSave && lastMessage?.role === 'user' && lastMessage.content === boundedText;
+        const offlineHistory = (alreadyEndsWithUserPrompt
+          ? baseMessages.slice(-4)
+          : baseMessages.slice(-4)
+        ).map((m) => ({
+          role: m.role,
+          content: compactClientHistoryContent(m.content),
+        }));
+
+        const localResult = await generateLocalOfflineResponse({
+          prompt: boundedText,
+          history: offlineHistory,
+          preferredLanguage,
+          signal: controller.signal,
+          onToken: (partial) => {
+            latestLocalPartial = partial;
+            if (offlineRafId === null) {
+              offlineRafId = window.requestAnimationFrame(flushLocalPartial);
+            }
+          },
+        });
+
+        if (offlineRafId !== null) {
+          window.cancelAnimationFrame(offlineRafId);
+          offlineRafId = null;
+        }
+
+        if (requestEpochRef.current !== epoch) return;
+
+        const cleanAnswer = localResult.text.trim();
+        if (!cleanAnswer) {
+          throw new Error('O modelo local não devolveu resposta para esta pergunta.');
+        }
+
+        // Consume 1 offline session question ONLY after successful processing
+        consumeOfflineQuestion(user.uid);
+        const finalTaggedContent = tagOfflineLocalAiResponse(localResult.modelLabel, cleanAnswer);
+
+        const latestExistingMs = messagesRef.current.reduce(
+          (max, m) => Math.max(max, getTimestampMillis(m.createdAt, extractEmbeddedTimestampMsFromId(m.id))),
+          0
+        );
+        const safeTurnBaseMs = Math.max(Date.now(), latestExistingMs + 1);
+        const optimisticItems: ChatMessage[] = [];
+        if (!skipUserSave && userMsgId) {
+          optimisticItems.push({
+            id: userMsgId,
+            conversationId: targetConversationId,
+            userId: user.uid,
+            role: 'user',
+            content: boundedText,
+            createdAt: makeTimestampFromMillis(safeTurnBaseMs),
+          });
+        }
+        optimisticItems.push({
+          id: modelMsgId,
+          conversationId: targetConversationId,
+          userId: user.uid,
+          role: 'model',
+          content: finalTaggedContent,
+          createdAt: makeTimestampFromMillis(safeTurnBaseMs + 1),
+        });
+
+        if (activeConversationIdRef.current === targetConversationId) {
+          setOptimisticMessages((prev) => [...prev, ...optimisticItems]);
+          setStreamingContent('');
+          setPendingUserMessage(null);
+          setPendingUserMessageId(null);
+        }
+
+        await saveMessageToConversation({
+          uid: user.uid,
+          conversationId: targetConversationId,
+          conversationExists: true,
+          categoryId: effectiveCategoryId,
+          role: 'model',
+          content: finalTaggedContent,
+          currentMessageCount: skipUserSave
+            ? Math.max(currentCount, baseMessages.length)
+            : currentCount + 1,
+          saveToCloud: settingsRef.current.privacy.saveCloudHistory,
+          messageId: modelMsgId,
+        }).catch(() => {});
+      } catch (offlineErr) {
+        if (offlineRafId !== null) {
+          window.cancelAnimationFrame(offlineRafId);
+        }
+        if (requestEpochRef.current !== epoch) return;
+        if (offlineErr instanceof DOMException && offlineErr.name === 'AbortError' && userAbortedRef.current) {
+          return;
+        }
+        setPendingUserMessage(null);
+        setStreamingContent('');
+        setChatError(
+          offlineErr instanceof Error
+            ? offlineErr.message === 'MODEL_NOT_DOWNLOADED'
+              ? 'O modelo offline não foi encontrado na cache deste dispositivo.'
+              : offlineErr.message
+            : 'Não foi possível processar a resposta offline neste momento.'
+        );
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        inFlightRef.current = false;
+        setIsGenerating(false);
+      }
+      return;
+    }
 
     if (!options?.studyLesson && !options?.skipUserSave) {
       if (
@@ -3411,7 +4032,13 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         ? Math.max(currentCount, baseMessages.length)
         : currentCount + 1;
 
+      const clientRequestId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `chat_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
       const requestBody = JSON.stringify({
+        clientRequestId,
         messages: historyForGemini,
         categoryId: effectiveCategoryId,
         preferredLanguage,
@@ -3468,6 +4095,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       if (!response.body) {
         throw new Error('O servidor não devolveu dados em streaming.');
       }
+
+      reportNetworkSuccess();
 
       if (!health.ok) {
         setHealthExplicitlyMissingKey(false);
@@ -3734,13 +4363,74 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         return;
       }
       partialStreamRef.current = null;
+
+      // Preserve any streamed partial response cleanly instead of discarding text received before failure
+      const trimmedPartial = accumulated.trim();
+      if (trimmedPartial.length > 0 && !userAbortedRef.current) {
+        const partialContent = `${trimmedPartial}\n\n*(Resposta interrompida antes de terminar — podes pedir para continuar ou tentar novamente.)*`;
+        const latestExistingMs = messagesRef.current.reduce(
+          (max, m) => Math.max(max, getTimestampMillis(m.createdAt, extractEmbeddedTimestampMsFromId(m.id))),
+          0
+        );
+        const safeTurnBaseMs = Math.max(Date.now(), latestExistingMs + 1);
+        const optimisticItems: ChatMessage[] = [];
+        if (!skipUserSave && userMsgId) {
+          optimisticItems.push({
+            id: userMsgId,
+            conversationId: targetConversationId,
+            userId: user.uid,
+            role: 'user',
+            content: boundedText,
+            createdAt: makeTimestampFromMillis(safeTurnBaseMs),
+          });
+        }
+        optimisticItems.push({
+          id: modelMsgId,
+          conversationId: targetConversationId,
+          userId: user.uid,
+          role: 'model',
+          content: partialContent,
+          createdAt: makeTimestampFromMillis(safeTurnBaseMs + 1),
+        });
+        if (activeConversationIdRef.current === targetConversationId) {
+          setOptimisticMessages((prev) => [...prev, ...optimisticItems]);
+        }
+        void userSavePromise
+          .catch(() => null)
+          .then(() =>
+            saveMessageToConversation({
+              uid: user.uid,
+              conversationId: targetConversationId,
+              conversationExists: userMessageSaved || existsInFirestore,
+              categoryId: effectiveCategoryId,
+              role: 'model',
+              content: partialContent,
+              currentMessageCount: skipUserSave
+                ? Math.max(currentCount, baseMessages.length)
+                : currentCount + 1,
+              saveToCloud: settingsRef.current.privacy.saveCloudHistory,
+              messageId: modelMsgId,
+            })
+          )
+          .catch(() => {});
+      }
+
       setPendingUserMessage(null);
       setStreamingContent('');
-      const msg = timedOut
-        ? 'O servidor demorou mais do que o esperado a responder. Tenta novamente em instantes!'
-        : err instanceof Error
-          ? err.message
-          : 'Estamos a fazer uma pequena pausa técnica. Verifica a tua ligação e tenta novamente.';
+      const networkDropped = isLikelyNetworkDisconnectError(err);
+      if (networkDropped) {
+        reportNetworkFailure();
+      }
+      const hasLocalOfflineModel = Boolean(getLocalAiSnapshot().downloadedModelKey);
+      const msg = networkDropped
+        ? hasLocalOfflineModel
+          ? 'Ligação à Internet perdida. O Luc AI Offline Mode foi ativado — podes enviar a tua pergunta usando o modelo de IA local.'
+          : 'Ligação à Internet perdida. Como ainda não transferiste um modelo de IA local, a tua mensagem ficou guardada para repetires assim que a rede regressar.'
+        : timedOut
+          ? 'O servidor demorou mais do que o esperado a responder. Tenta novamente em instantes.'
+          : err instanceof Error
+            ? err.message
+            : 'Ocorreu uma instabilidade temporária ao processar o pedido. Verifica a ligação e tenta novamente.';
       setChatError(msg);
       if (activeAttachments.length === 0) {
         setLastFailedRequest({
@@ -3763,6 +4453,9 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       }
       inFlightRef.current = false;
       setIsGenerating(false);
+    }
+    } finally {
+      sendDispatchLockRef.current = false;
     }
   };
 
@@ -3898,6 +4591,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     idTokenRef.current = null;
     try {
       clearUserPrivateCache(user.uid, false);
+      await clearUserOfflineSyncQueue(user.uid);
       await clearUserAiImageHistory(user.uid);
       await clearUserAiVideoHistory(user.uid);
       await signOut(auth);
@@ -3907,10 +4601,14 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     }
   };
 
+  const offlineRemaining = getOfflineRemainingQuestions(offlineSession);
+  const offlineLimitReached = !isOnline && isOfflineQuestionLimitReached(offlineSession);
+
   const canSend =
     (inputText.trim().length > 0 || attachments.length > 0) &&
     !isGenerating &&
-    !healthExplicitlyMissingKey;
+    !(isOnline && healthExplicitlyMissingKey) &&
+    !offlineLimitReached;
 
   const activeConv = useMemo(
     () => conversations.find((c) => c.id === activeConversationId),
@@ -4026,8 +4724,53 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             </div>
           </div>
 
-          {/* Right Grouped Floating Action Pill + Install App */}
+          {/* Right Grouped Online/Offline Indicator + Install App + Action Pill */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setOfflineModalOpen(true)}
+              aria-label={
+                isOnline
+                  ? 'Estado: Online. Abrir configurações de modo offline'
+                  : localAiStatus.downloadedModelKey
+                    ? `Estado: Offline (IA local pronta). ${offlineRemaining} de ${MAX_OFFLINE_QUESTIONS} perguntas disponíveis`
+                    : 'Estado: Sem Internet. Modelo offline não transferido'
+              }
+              title={
+                isOnline
+                  ? 'Modo Online ativo · Gerir IA Offline'
+                  : localAiStatus.downloadedModelKey
+                    ? `Luc AI Offline Mode ativo · ${offlineRemaining}/${MAX_OFFLINE_QUESTIONS} perguntas disponíveis`
+                    : 'Sem Internet · Nenhum modelo de IA local transferido'
+              }
+              className={`h-9 px-2.5 sm:px-3 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0 ${
+                isOnline
+                  ? 'bg-emerald-500/10 hover:bg-emerald-500/18 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {isOnline ? (
+                <>
+                  <Wifi className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">
+                    {isSyncingOffline ? 'A sincronizar...' : 'Online'}
+                  </span>
+                  {pendingSyncCount > 0 && !isSyncingOffline && (
+                    <span className="tabular-nums text-[10px] opacity-80">({pendingSyncCount})</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                  <span>Offline</span>
+                  {localAiStatus.downloadedModelKey && (
+                    <span className="tabular-nums text-[11px] opacity-90">
+                      · {offlineRemaining}/{MAX_OFFLINE_QUESTIONS}
+                    </span>
+                  )}
+                </>
+              )}
+            </button>
             <PWAInstallButton onOpenInstallModal={() => setInstallModalOpen(true)} />
             <div ref={topMenuRef} className="relative shrink-0">
               <div className="h-11 rounded-full bg-white dark:bg-[#0E162D] border border-slate-200/90 dark:border-white/12 shadow-[0_2px_10px_rgba(15,23,42,0.06)] dark:shadow-none px-1.5 flex items-center gap-0.5">
@@ -4240,8 +4983,26 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
           </div>
         </header>
 
+        {/* Offline / Reconnect Sync Notification Banner */}
+        {offlineSyncBanner && (
+          <div className="shrink-0 bg-emerald-500/12 border-b border-emerald-500/30 px-3.5 sm:px-5 py-2 text-xs text-emerald-900 dark:text-emerald-100 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Wifi className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="leading-snug">{offlineSyncBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOfflineSyncBanner(null)}
+              aria-label="Fechar aviso"
+              className="p-1 rounded-md opacity-70 hover:opacity-100"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Non-blocking Firestore Quota Protection Banner */}
-        {firestoreStatus.exhausted && !quotaBannerDismissed && (
+        {firestoreStatus.exhausted && !quotaBannerDismissed && isOnline && (
           <div className="shrink-0 bg-amber-500/12 border-b border-amber-500/30 px-3.5 sm:px-5 py-2 text-xs text-amber-900 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <CloudOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -4276,7 +5037,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
           onScroll={handleScrollContainerScroll}
           className="flex-1 overflow-y-auto scroll-pb-8 overscroll-contain"
         >
-          {!health.checking && healthExplicitlyMissingKey && (
+          {isOnline && !health.checking && healthExplicitlyMissingKey && (
             <div className="w-full max-w-5xl xl:max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 pt-3">
               <div
                 role="alert"
@@ -4341,6 +5102,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                     {lastFailedRequest && (
                       <button
                         type="button"
+                        disabled={isGenerating}
                         onClick={() =>
                           void handleSendMessage(lastFailedRequest.prompt, {
                             skipUserSave: lastFailedRequest.userMessageSaved,
@@ -4349,7 +5111,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                             categoryIdOverride: lastFailedRequest.categoryId,
                           })
                         }
-                        className="shrink-0 min-h-[38px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-xs font-medium inline-flex items-center gap-1.5 self-start sm:self-auto"
+                        className="shrink-0 min-h-[38px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5 self-start sm:self-auto"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
                         <span>Tentar novamente</span>
@@ -4442,6 +5204,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                       skipUserSave: true,
                     })
                   }
+                  onDeleteAiImageBatch={(batchId) => void handleDeleteGeneratedImageBatch(batchId)}
                   onRegenerateAiVideo={(meta) =>
                     void handleGenerateAiVideo(meta.prompt, {
                       aspectRatio: meta.aspectRatio,
@@ -4567,6 +5330,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                   {lastFailedRequest && (
                     <button
                       type="button"
+                      disabled={isGenerating}
                       onClick={() =>
                         void handleSendMessage(lastFailedRequest.prompt, {
                           skipUserSave: lastFailedRequest.userMessageSaved,
@@ -4575,7 +5339,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                           categoryIdOverride: lastFailedRequest.categoryId,
                         })
                       }
-                      className="shrink-0 min-h-[38px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-xs font-medium inline-flex items-center gap-1.5 self-start sm:self-auto"
+                      className="shrink-0 min-h-[38px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5 self-start sm:self-auto"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Tentar novamente</span>
@@ -4645,6 +5409,80 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             }}
             className="hidden"
           />
+
+          {!isOnline && (
+            <div className="w-full max-w-4xl xl:max-w-5xl mx-auto mb-2">
+              {offlineLimitReached ? (
+                <div
+                  role="status"
+                  className="rounded-2xl bg-amber-500/12 border border-amber-500/35 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span className="leading-snug">
+                      <strong>Limite offline atingido (0 de {MAX_OFFLINE_QUESTIONS}).</strong> As tuas conversas estão guardadas localmente e serão sincronizadas assim que a Internet regressar.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOfflineModalOpen(true)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 font-semibold shrink-0"
+                  >
+                    Ver estado
+                  </button>
+                </div>
+              ) : (
+                <div
+                  role="status"
+                  className="rounded-2xl bg-[#F4F6FB] dark:bg-[#0D142B] border border-amber-500/35 px-3.5 py-2 text-xs text-slate-700 dark:text-slate-200 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Cpu className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span className="truncate font-medium">
+                      {localAiStatus.downloadedModelKey ? (
+                        <>
+                          Luc AI Offline Mode ·{' '}
+                          <strong className="tabular-nums text-amber-700 dark:text-amber-300">
+                            {offlineRemaining} de {MAX_OFFLINE_QUESTIONS}
+                          </strong>{' '}
+                          perguntas disponíveis · {LOCAL_AI_MODELS[localAiStatus.downloadedModelKey].shortLabel}
+                        </>
+                      ) : (
+                        <>
+                          Sem ligação à Internet ·{' '}
+                          <strong className="text-amber-700 dark:text-amber-300">
+                            Modelo offline não instalado
+                          </strong>{' '}
+                          (IA local indisponível até transferência online)
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1" aria-hidden="true">
+                      {Array.from({ length: MAX_OFFLINE_QUESTIONS }).map((_, idx) => (
+                        <span
+                          key={idx}
+                          className={`w-2.5 h-1.5 rounded-full transition-colors ${
+                            idx < offlineRemaining
+                              ? 'bg-amber-500 dark:bg-amber-400'
+                              : 'bg-slate-300 dark:bg-white/15'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setOfflineModalOpen(true)}
+                      className="text-[11px] font-semibold text-indigo-600 dark:text-teal-300 hover:underline"
+                    >
+                      IA Offline
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <form
             onSubmit={(e) => {
@@ -4957,10 +5795,10 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                 <button
                   type="button"
                   onClick={() => setToolsMenuOpen((prev) => !prev)}
-                  disabled={isGenerating || healthExplicitlyMissingKey}
+                  disabled={isGenerating || !isOnline || (isOnline && healthExplicitlyMissingKey)}
                   aria-label="Adicionar anexos e ferramentas"
                   aria-expanded={toolsMenuOpen}
-                  title="Anexos, imagem IA, vídeo IA e ferramentas"
+                  title={!isOnline ? 'Ferramentas avançadas requerem ligação à Internet' : 'Anexos, imagem IA, vídeo IA e ferramentas'}
                   className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 ${
                     toolsMenuOpen || imageMode || videoMode
                       ? 'bg-indigo-100 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200'
@@ -4989,19 +5827,25 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                     }
                   }}
                   placeholder={
-                    healthExplicitlyMissingKey
+                    isOnline && healthExplicitlyMissingKey
                       ? 'Configura GEMINI_API_KEY para enviar mensagens...'
-                      : videoMode
-                        ? ui.composerVideoPlaceholder
-                        : imageMode
-                          ? ui.composerImagePlaceholder
-                          : attachments.length > 0
-                            ? ui.composerAttachPlaceholder
-                            : studyGuideCategory
-                              ? `Pergunta sobre ${getCategoryMeta(studyGuideCategory).title}...`
-                              : ui.composerPlaceholder
+                      : offlineLimitReached
+                        ? 'Limite de 5 perguntas offline atingido. Liga-te à Internet para continuar...'
+                        : !isOnline
+                          ? localAiStatus.downloadedModelKey
+                            ? `Pergunta ao LUC AI offline (${offlineRemaining}/${MAX_OFFLINE_QUESTIONS} restantes)...`
+                            : 'Modelo offline ainda não transferido — abre IA Offline quando estiveres online...'
+                          : videoMode
+                            ? ui.composerVideoPlaceholder
+                            : imageMode
+                              ? ui.composerImagePlaceholder
+                              : attachments.length > 0
+                                ? ui.composerAttachPlaceholder
+                                : studyGuideCategory
+                                  ? `Pergunta sobre ${getCategoryMeta(studyGuideCategory).title}...`
+                                  : ui.composerPlaceholder
                   }
-                  disabled={isGenerating || healthExplicitlyMissingKey}
+                  disabled={isGenerating || (isOnline && healthExplicitlyMissingKey) || offlineLimitReached}
                   maxLength={BLUEPRINT_LIMITS.MESSAGE_CONTENT_MAX}
                   aria-label="Caixa de mensagem"
                   className="flex-1 min-w-0 bg-transparent px-1.5 py-2 text-[15px] text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 resize-none focus:outline-none max-h-[144px] overflow-y-auto leading-6 disabled:opacity-60"
@@ -5015,9 +5859,9 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                       setStudyGuideCategory(null);
                       setVoicePanelOpen(true);
                     }}
-                    disabled={healthExplicitlyMissingKey}
+                    disabled={!isOnline || (isOnline && healthExplicitlyMissingKey)}
                     aria-label={ui.voiceMode}
-                    title="Ditar ou conversar por voz com o LUC AI"
+                    title={!isOnline ? 'Modo de voz em tempo real requer ligação à Internet' : 'Ditar ou conversar por voz com o LUC AI'}
                     className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 ${
                       voicePanelOpen
                         ? 'bg-teal-500/20 text-teal-700 dark:text-teal-300'
@@ -5051,7 +5895,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      if (settings.voice.voiceModeEnabled) {
+                      if (isOnline && settings.voice.voiceModeEnabled) {
                         handleStopSpeaking();
                         setStudyGuideCategory(null);
                         setVoicePanelOpen(true);
@@ -5059,9 +5903,15 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                         textareaRef.current?.focus();
                       }
                     }}
-                    disabled={healthExplicitlyMissingKey}
+                    disabled={!isOnline || (isOnline && healthExplicitlyMissingKey)}
                     aria-label={settings.voice.voiceModeEnabled ? ui.voiceMode : ui.sendMessage}
-                    title={settings.voice.voiceModeEnabled ? 'Conversa por voz em tempo real' : ui.sendMessage}
+                    title={
+                      !isOnline
+                        ? 'Escreve uma pergunta para enviar offline'
+                        : settings.voice.voiceModeEnabled
+                          ? 'Conversa por voz em tempo real'
+                          : ui.sendMessage
+                    }
                     className="w-10 h-10 rounded-full bg-gradient-to-tr from-[#4F46E5] to-[#0D9488] hover:from-indigo-500 hover:to-teal-500 text-white shadow-md shadow-indigo-900/20 flex items-center justify-center shrink-0 transition-all active:scale-95 disabled:opacity-40 disabled:shadow-none"
                   >
                     <AudioLines className="w-[18px] h-[18px]" strokeWidth={2.1} />
@@ -5113,7 +5963,17 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
           setLatestMessages([]);
           setDraftConversationId(createNewConversationId());
         }}
+        onSyncPendingNow={runPendingSync}
+        isSyncingPending={isSyncingOffline}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <OfflineModelModal
+        isOpen={offlineModalOpen}
+        uid={user.uid}
+        onSyncPendingNow={runPendingSync}
+        isSyncingPending={isSyncingOffline}
+        onClose={() => setOfflineModalOpen(false)}
       />
 
       <StudiesHubModal
@@ -5138,9 +5998,9 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         uid={user.uid}
         conversations={conversations}
         activeMessagesMap={activeMessagesMap}
-        cloudImageRecords={cloudImageRecords}
+        cloudImageRecords={mergedCloudImageRecords}
         onDeleteCloudImageRecord={(batchId) =>
-          void deleteGeneratedImageReference(user.uid, batchId)
+          void handleDeleteGeneratedImageBatch(batchId)
         }
         onSelectConversation={handleSelectConversation}
         onStartImageCreation={handleActivateImageCreation}

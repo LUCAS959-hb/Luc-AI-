@@ -251,12 +251,32 @@ export function base64ToBlob(base64Data: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType || 'image/png' });
 }
 
-export async function resolveImageBlob(item: GeneratedAiImageItem): Promise<Blob> {
+export async function resolveImageBlob(
+  item: GeneratedAiImageItem,
+  getToken?: (forceRefresh?: boolean) => Promise<string | null>
+): Promise<Blob> {
   if (item.base64Data) {
     return base64ToBlob(item.base64Data, item.mimeType);
   }
   if (item.url) {
-    const res = await fetch(item.url);
+    const isLocalApi = item.url.startsWith('/api/');
+    let res = await fetch(item.url);
+    if ((res.status === 401 || res.status === 403) && getToken && isLocalApi) {
+      const token = await getToken(false).catch(() => null);
+      if (token) {
+        res = await fetch(item.url, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+      if (res.status === 401) {
+        const refreshedToken = await getToken(true).catch(() => null);
+        if (refreshedToken) {
+          res = await fetch(item.url, {
+            headers: { Authorization: `Bearer ${refreshedToken}` },
+          });
+        }
+      }
+    }
     if (!res.ok) {
       throw new Error('Não foi possível obter os dados da imagem.');
     }
@@ -267,9 +287,10 @@ export async function resolveImageBlob(item: GeneratedAiImageItem): Promise<Blob
 
 export async function downloadGeneratedImage(
   item: GeneratedAiImageItem,
-  promptTitle: string
+  promptTitle: string,
+  getToken?: (forceRefresh?: boolean) => Promise<string | null>
 ): Promise<void> {
-  const blob = await resolveImageBlob(item);
+  const blob = await resolveImageBlob(item, getToken);
   const mime = blob.type || item.mimeType || 'image/png';
   const ext = mime.includes('jpeg') || mime.includes('jpg')
     ? 'jpg'
@@ -289,9 +310,10 @@ export async function downloadGeneratedImage(
 
 export async function shareGeneratedImage(
   item: GeneratedAiImageItem,
-  promptTitle: string
+  promptTitle: string,
+  getToken?: (forceRefresh?: boolean) => Promise<string | null>
 ): Promise<'shared' | 'copied' | 'downloaded'> {
-  const blob = await resolveImageBlob(item);
+  const blob = await resolveImageBlob(item, getToken);
   const mime = blob.type || item.mimeType || 'image/png';
   const ext = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : 'png';
   const filename = `${slugifyImageFilename(promptTitle, `-${item.index + 1}`)}.${ext}`;
@@ -326,6 +348,6 @@ export async function shareGeneratedImage(
     }
   }
 
-  await downloadGeneratedImage(item, promptTitle);
+  await downloadGeneratedImage(item, promptTitle, getToken);
   return 'downloaded';
 }

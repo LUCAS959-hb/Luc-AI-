@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, inArray, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import { imageJobs } from './schema.ts';
 import { getOrCreateUser } from './users.ts';
@@ -138,43 +138,101 @@ export async function getImageJobByBatchIdForUser(batchId: string, userId: strin
 }
 
 export async function findImageJobStorageByImageId(imageId: string, userId?: string) {
-  // Fast lookup for image jobs containing this imageId in recent records
-  const whereClause = userId ? eq(imageJobs.userId, userId) : eq(imageJobs.status, 'completed');
-  const recent = await db
+  if (!/^[a-zA-Z0-9_-]{4,80}$/.test(imageId)) {
+    return null;
+  }
+  const escapedId = imageId.replace(/[\\%_]/g, '\\$&');
+  const idLikePattern = `%${escapedId}%`;
+  const ownerClause = userId ? eq(imageJobs.userId, userId) : eq(imageJobs.status, 'completed');
+
+  const candidates = await db
     .select()
     .from(imageJobs)
-    .where(whereClause)
+    .where(
+      and(
+        ownerClause,
+        or(
+          ilike(imageJobs.imagesMetaJson, idLikePattern),
+          ilike(imageJobs.storagePathsJson, idLikePattern)
+        )
+      )
+    )
     .orderBy(desc(imageJobs.createdAt))
-    .limit(150);
+    .limit(20);
 
-  for (const row of recent) {
-    if (!row.imagesMetaJson) continue;
-    try {
-      const items = JSON.parse(row.imagesMetaJson) as Array<{
-        id: string;
-        mimeType?: string;
-        storagePath?: string;
-        storageProvider?: string;
-        storageBucket?: string | null;
-      }>;
-      const found = items.find((it) => it.id === imageId);
-      if (found) {
-        return { row, item: found };
+  for (const row of candidates) {
+    if (row.imagesMetaJson) {
+      try {
+        const items = JSON.parse(row.imagesMetaJson) as Array<{
+          id: string;
+          mimeType?: string;
+          storagePath?: string;
+          storageProvider?: string;
+          storageBucket?: string | null;
+        }>;
+        const found = items.find((it) => it.id === imageId);
+        if (found) {
+          return { row, item: found };
+        }
+      } catch {
+        // Fallback to storagePathsJson below
       }
-    } catch {
-      // Skip malformed JSON
+    }
+
+    if (row.storagePathsJson) {
+      try {
+        const paths = JSON.parse(row.storagePathsJson) as string[];
+        const matchedPath = paths.find(
+          (p) =>
+            typeof p === 'string' &&
+            (p.endsWith(`/${imageId}.png`) ||
+              p.endsWith(`/${imageId}.jpg`) ||
+              p.endsWith(`/${imageId}.jpeg`) ||
+              p.endsWith(`/${imageId}.webp`) ||
+              p.startsWith(`${imageId}.`))
+        );
+        if (matchedPath) {
+          const ext = matchedPath.split('.').pop()?.toLowerCase();
+          const mimeType =
+            ext === 'jpg' || ext === 'jpeg'
+              ? 'image/jpeg'
+              : ext === 'webp'
+                ? 'image/webp'
+                : 'image/png';
+          return {
+            row,
+            item: {
+              id: imageId,
+              mimeType,
+              storagePath: matchedPath,
+              storageProvider: row.storageProvider ?? undefined,
+              storageBucket: row.storageBucket,
+            },
+          };
+        }
+      } catch {
+        // Skip malformed storagePathsJson
+      }
     }
   }
   return null;
 }
 
-export async function listUserImageJobs(userId: string, limitCount = 30) {
+export async function listUserImageJobs(userId: string, limitCount = 60) {
   return db
     .select()
     .from(imageJobs)
     .where(eq(imageJobs.userId, userId))
     .orderBy(desc(imageJobs.createdAt))
-    .limit(Math.max(1, Math.min(60, limitCount)));
+    .limit(Math.max(1, Math.min(100, limitCount)));
+}
+
+export async function deleteImageJobForUser(batchId: string, userId: string) {
+  const rows = await db
+    .delete(imageJobs)
+    .where(and(eq(imageJobs.batchId, batchId), eq(imageJobs.userId, userId)))
+    .returning();
+  return rows[0] ?? null;
 }
 
 export async function getUserImageQuotaStatsFromDb(

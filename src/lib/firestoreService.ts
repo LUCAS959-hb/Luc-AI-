@@ -60,6 +60,15 @@ import {
   setCachedProfile,
   upsertCachedConversation,
 } from './localCache';
+import { getConnectivitySnapshot } from './offlineConnectivity';
+import {
+  clearUserOfflineSyncQueue,
+  enqueueOfflineMutation,
+  getPendingOfflineSnapshotSync,
+  listPendingOfflineMutations,
+  markOfflineMutationAttempted,
+  removeOfflineMutation,
+} from './offlineSyncQueue';
 
 export const CONVERSATIONS_PAGE_SIZE = 25;
 export const INITIAL_MESSAGES_LIMIT = 25;
@@ -668,12 +677,13 @@ async function syncConversationSql(
   path: string,
   method: 'POST' | 'PATCH' | 'DELETE',
   body?: Record<string, unknown>
-): Promise<void> {
+): Promise<boolean> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
+  if (!user || !user.emailVerified) return false;
+  if (!getConnectivitySnapshot().isOnline) return false;
   try {
     const token = await user.getIdToken();
-    await fetch(path, {
+    const res = await fetch(path, {
       method,
       headers: {
         'Content-Type': 'application/json',
@@ -681,8 +691,10 @@ async function syncConversationSql(
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
+    return res.ok;
   } catch {
     // Best-effort secondary PostgreSQL persistence
+    return false;
   }
 }
 
@@ -1136,12 +1148,15 @@ export function subscribeConversations(
           docs.sort(compareConversationsNewestFirst);
         }
 
-        // Deduplicate by id and merge recent locally cached conversations not yet returned
+        // Deduplicate by id and merge locally cached & pending-offline conversations
         const nowMs = Date.now();
-        if (isFromCache && docs.length === 0 && prevCached.length > 0) {
+        const pendingSync = getPendingOfflineSnapshotSync(uid);
+        const filteredPrevCached = prevCached.filter((c) => !pendingSync.deletedConvIds.has(c.id));
+
+        if ((isFromCache || !getConnectivitySnapshot().isOnline) && docs.length === 0 && filteredPrevCached.length > 0) {
           onData({
-            conversations: prevCached.slice(0, pageLimit),
-            hasMore: prevCached.length > pageLimit,
+            conversations: filteredPrevCached.slice(0, pageLimit),
+            hasMore: filteredPrevCached.length > pageLimit,
             fromCache: true,
           });
           return;
@@ -1150,16 +1165,17 @@ export function subscribeConversations(
         const mergedMap = new Map<string, Conversation>();
         const remotePage = useFallbackQuery ? docs : docs.slice(0, pageLimit);
         for (const conv of remotePage) {
-          if (conv && conv.id && conv.userId === uid) {
+          if (conv && conv.id && conv.userId === uid && !pendingSync.deletedConvIds.has(conv.id)) {
             mergedMap.set(conv.id, conv);
           }
         }
         const allowOlderPagesFromCache = !useFallbackQuery && docs.length > pageLimit;
-        for (const cachedConv of prevCached) {
+        for (const cachedConv of filteredPrevCached) {
           if (!cachedConv || cachedConv.userId !== uid) continue;
           if (!mergedMap.has(cachedConv.id)) {
             const updatedAtMs = getTimestampMillis(cachedConv.updatedAt, 0);
             const keepCachedConv =
+              pendingSync.pendingConvIds.has(cachedConv.id) ||
               nowMs - updatedAtMs < 30_000 ||
               ((isFromCache || allowOlderPagesFromCache) && cachedConv.messageCount > 0);
             if (keepCachedConv) {
@@ -1170,7 +1186,7 @@ export function subscribeConversations(
 
         const merged = Array.from(mergedMap.values()).sort(compareConversationsNewestFirst);
 
-        setCachedConversations(uid, useFallbackQuery ? (docs.length > 0 ? merged : prevCached) : merged);
+        setCachedConversations(uid, useFallbackQuery ? (docs.length > 0 ? merged : filteredPrevCached) : merged);
         const hasMore = useFallbackQuery
           ? merged.length > pageLimit
           : docs.length > pageLimit || merged.length > pageLimit;
@@ -1357,7 +1373,8 @@ export function subscribeLatestMessages(
             return;
           }
 
-          // Merge authoritative remote docs with any locally cached pending messages created in the last 30s
+          // Merge authoritative remote docs with locally cached & pending-offline messages
+          const pendingSync = getPendingOfflineSnapshotSync(uid);
           const mergedMap = new Map<string, ChatMessage>();
           for (const remoteMsg of allDocs) {
             if (remoteMsg && remoteMsg.id && remoteMsg.userId === uid) {
@@ -1369,9 +1386,12 @@ export function subscribeLatestMessages(
             if (!mergedMap.has(cachedMsg.id)) {
               const msgMs = getTimestampMillis(cachedMsg.createdAt, 0);
               const isRecentlyWritten = nowMs - msgMs < 30_000;
+              const isPendingOffline =
+                pendingSync.pendingMsgIds.has(cachedMsg.id) ||
+                pendingSync.pendingConvIds.has(conversationId);
               const parentNotYetSynced =
                 allDocs.length === 0 && !confirmedRemoteConversationIds.has(`${uid}:${conversationId}`);
-              if (isRecentlyWritten || parentNotYetSynced) {
+              if (isRecentlyWritten || isPendingOffline || parentNotYetSynced) {
                 mergedMap.set(cachedMsg.id, cachedMsg);
               }
             }
@@ -1390,7 +1410,7 @@ export function subscribeLatestMessages(
           return;
         }
 
-        if (isFromCache && snapshot.docs.length === 0 && prevCached.length > 0) {
+        if ((isFromCache || !getConnectivitySnapshot().isOnline) && snapshot.docs.length === 0 && prevCached.length > 0) {
           onData({
             messages: prevCached.slice(-INITIAL_MESSAGES_LIMIT),
             hasMoreOlder: prevCached.length > INITIAL_MESSAGES_LIMIT,
@@ -1412,7 +1432,8 @@ export function subscribeLatestMessages(
             )
           );
 
-        // Preserve older already-cached messages + recent pending messages + newest live messages
+        // Preserve older already-cached messages + pending-offline messages + newest live messages
+        const pendingSync = getPendingOfflineSnapshotSync(uid);
         const mergedMap = new Map<string, ChatMessage>();
         for (const m of prevCached) {
           if (m && m.id && m.userId === uid) mergedMap.set(m.id, m);
@@ -1431,8 +1452,12 @@ export function subscribeLatestMessages(
           if (!cachedMsg || cachedMsg.userId !== uid) continue;
           if (!visibleMap.has(cachedMsg.id)) {
             const msgMs = getTimestampMillis(cachedMsg.createdAt, 0);
+            const isPendingOffline =
+              pendingSync.pendingMsgIds.has(cachedMsg.id) ||
+              pendingSync.pendingConvIds.has(conversationId);
             if (
               nowMs - msgMs < 30_000 ||
+              isPendingOffline ||
               (chronological.length === 0 && !confirmedRemoteConversationIds.has(`${uid}:${conversationId}`))
             ) {
               visibleMap.set(cachedMsg.id, cachedMsg);
@@ -1934,14 +1959,19 @@ export async function renameConversation(
     });
   }
 
+  if (!getConnectivitySnapshot().isOnline || isFirestoreQuotaBlocked('write')) {
+    await enqueueOfflineMutation(uid, {
+      type: 'rename_conversation',
+      conversationId,
+      payload: { title: cleanTitle },
+    });
+    if (isFirestoreQuotaBlocked('write')) recordWriteAvoided(1);
+    return;
+  }
+
   void syncConversationSql(`/api/conversations/${encodeURIComponent(conversationId)}`, 'PATCH', {
     title: cleanTitle,
   });
-
-  if (isFirestoreQuotaBlocked('write')) {
-    recordWriteAvoided(1);
-    return;
-  }
 
   const path = `conversations/${conversationId}`;
   const payload = {
@@ -1950,7 +1980,14 @@ export async function renameConversation(
   };
   try {
     const serverStatus = await checkParentConversationExistsOnServer(uid, conversationId);
-    if (serverStatus === 'offline') return;
+    if (serverStatus === 'offline') {
+      await enqueueOfflineMutation(uid, {
+        type: 'rename_conversation',
+        conversationId,
+        payload: { title: cleanTitle },
+      });
+      return;
+    }
     if (serverStatus === 'missing') {
       await createParentConversationOnServer({
         uid,
@@ -1972,6 +2009,11 @@ export async function renameConversation(
   } catch (error) {
     if (isFirestoreQuotaError(error) || isTransientNetworkError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded(error, 'write');
+      await enqueueOfflineMutation(uid, {
+        type: 'rename_conversation',
+        conversationId,
+        payload: { title: cleanTitle },
+      });
       return;
     }
     if (isPermissionError(error) || isNotFoundError(error)) {
@@ -1991,17 +2033,31 @@ export async function renameConversation(
 
 export async function deleteConversation(uid: string, conversationId: string): Promise<void> {
   removeCachedConversation(uid, conversationId);
-  void syncConversationSql(`/api/conversations/${encodeURIComponent(conversationId)}`, 'DELETE');
 
-  if (isFirestoreQuotaBlocked('write') || isFirestoreQuotaBlocked('read')) {
-    recordWriteAvoided(1);
+  if (!getConnectivitySnapshot().isOnline || isFirestoreQuotaBlocked('write') || isFirestoreQuotaBlocked('read')) {
+    await enqueueOfflineMutation(uid, {
+      type: 'delete_conversation',
+      conversationId,
+      payload: {},
+    });
+    if (isFirestoreQuotaBlocked('write')) recordWriteAvoided(1);
     return;
   }
+
+  void syncConversationSql(`/api/conversations/${encodeURIComponent(conversationId)}`, 'DELETE');
 
   const path = `conversations/${conversationId}`;
   try {
     const serverStatus = await checkParentConversationExistsOnServer(uid, conversationId);
-    if (serverStatus === 'missing' || serverStatus === 'offline') {
+    if (serverStatus === 'offline') {
+      await enqueueOfflineMutation(uid, {
+        type: 'delete_conversation',
+        conversationId,
+        payload: {},
+      });
+      return;
+    }
+    if (serverStatus === 'missing') {
       confirmedRemoteConversationIds.delete(`${uid}:${conversationId}`);
       return;
     }
@@ -2030,6 +2086,11 @@ export async function deleteConversation(uid: string, conversationId: string): P
   } catch (error) {
     if (isFirestoreQuotaError(error) || isTransientNetworkError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded(error, 'write');
+      await enqueueOfflineMutation(uid, {
+        type: 'delete_conversation',
+        conversationId,
+        payload: {},
+      });
       return;
     }
     if (isPermissionError(error)) {
@@ -2041,7 +2102,8 @@ export async function deleteConversation(uid: string, conversationId: string): P
 
 export async function deleteAllUserConversations(uid: string): Promise<void> {
   clearUserConversationCaches(uid);
-  if (isFirestoreQuotaBlocked('write') || isFirestoreQuotaBlocked('read')) {
+  await clearUserOfflineSyncQueue(uid);
+  if (!getConnectivitySnapshot().isOnline || isFirestoreQuotaBlocked('write') || isFirestoreQuotaBlocked('read')) {
     return;
   }
 
@@ -2165,31 +2227,54 @@ export async function saveMessageToConversation(params: {
     createdAt: msgTs,
   });
 
-  if (saveToCloud && currentUser.emailVerified) {
-    void syncConversationSql('/api/conversations/sync', 'POST', {
-      conversation: {
-        id: conversationId,
+  const queuePendingMessage = async () => {
+    if (!saveToCloud || !currentUser.emailVerified) return;
+    await enqueueOfflineMutation(uid, {
+      type: 'upsert_message',
+      conversationId,
+      payload: {
         title: resolvedTitle,
         categoryId: cachedConv?.categoryId ?? categoryId,
         messageCount: nextCount,
-        pinned: cachedConv?.pinned,
-        archived: cachedConv?.archived,
-        createdAtMs: getTimestampMillis(cachedConv?.createdAt, monotonicMsgMs),
-        updatedAtMs: convUpdatedMs,
-      },
-      message: {
-        id: messageId,
-        role,
-        content: cleanContent,
-        clientTimestampMs: monotonicMsgMs,
+        message: {
+          id: messageId,
+          role,
+          content: cleanContent,
+          createdAtMs: monotonicMsgMs,
+        },
       },
     });
-  }
+  };
 
-  if (!saveToCloud || isFirestoreQuotaBlocked('write') || !currentUser.emailVerified) {
+  if (!saveToCloud || !currentUser.emailVerified) {
     recordWriteAvoided(2);
     return messageId;
   }
+
+  if (!getConnectivitySnapshot().isOnline || isFirestoreQuotaBlocked('write')) {
+    await queuePendingMessage();
+    recordWriteAvoided(2);
+    return messageId;
+  }
+
+  void syncConversationSql('/api/conversations/sync', 'POST', {
+    conversation: {
+      id: conversationId,
+      title: resolvedTitle,
+      categoryId: cachedConv?.categoryId ?? categoryId,
+      messageCount: nextCount,
+      pinned: cachedConv?.pinned,
+      archived: cachedConv?.archived,
+      createdAtMs: getTimestampMillis(cachedConv?.createdAt, monotonicMsgMs),
+      updatedAtMs: convUpdatedMs,
+    },
+    message: {
+      id: messageId,
+      role,
+      content: cleanContent,
+      clientTimestampMs: monotonicMsgMs,
+    },
+  });
 
   return enqueueConversationWrite(uid, conversationId, async () => {
     const convRef = doc(db, 'conversations', conversationId);
@@ -2209,6 +2294,7 @@ export async function saveMessageToConversation(params: {
       }
 
       if (parentStatus === 'offline') {
+        await queuePendingMessage();
         return;
       }
 
@@ -2339,6 +2425,7 @@ export async function saveMessageToConversation(params: {
         if (isFirestoreQuotaError(error)) {
           markFirestoreQuotaExceeded(error, 'write');
         }
+        await queuePendingMessage();
         return messageId;
       }
 
@@ -2840,4 +2927,186 @@ export function createNewConversationId(): string {
 
 export function createNewMessageId(): string {
   return generateValidId('msg');
+}
+
+const activeOfflineSyncRuns = new Map<string, Promise<{ syncedCount: number; remainingCount: number }>>();
+
+/**
+ * Flushes any conversations, messages, renames, or deletions recorded offline
+ * to Firestore and PostgreSQL once genuine Internet connectivity returns.
+ */
+export async function syncPendingOfflineData(
+  uid: string
+): Promise<{ syncedCount: number; remainingCount: number }> {
+  const existingRun = activeOfflineSyncRuns.get(uid);
+  if (existingRun) {
+    return existingRun;
+  }
+
+  const run = (async () => {
+    const currentUser = auth.currentUser;
+    if (
+      !currentUser ||
+      currentUser.uid !== uid ||
+      !currentUser.emailVerified ||
+      !getConnectivitySnapshot().isOnline
+    ) {
+      const pending = await listPendingOfflineMutations(uid);
+      return { syncedCount: 0, remainingCount: pending.length };
+    }
+
+    const mutations = await listPendingOfflineMutations(uid);
+    if (mutations.length === 0) {
+      return { syncedCount: 0, remainingCount: 0 };
+    }
+
+    let syncedCount = 0;
+
+    for (const mut of mutations) {
+      if (!getConnectivitySnapshot().isOnline) break;
+
+      try {
+        if (mut.type === 'upsert_message' && mut.payload.message) {
+          const msg = mut.payload.message;
+          const cachedConv = getCachedConversations(uid).find(
+            (c) => c.id === mut.conversationId
+          );
+          const resolvedTitle = sanitizeString(
+            mut.payload.title || cachedConv?.title || 'Nova conversa',
+            BLUEPRINT_LIMITS.TITLE_MAX,
+            'Nova conversa'
+          );
+          const resolvedCategory: CategoryId =
+            mut.payload.categoryId ?? cachedConv?.categoryId ?? 'general';
+
+          const sqlOk = await syncConversationSql('/api/conversations/sync', 'POST', {
+            conversation: {
+              id: mut.conversationId,
+              title: resolvedTitle,
+              categoryId: resolvedCategory,
+              messageCount: mut.payload.messageCount ?? cachedConv?.messageCount ?? 1,
+              pinned: cachedConv?.pinned,
+              archived: cachedConv?.archived,
+              createdAtMs: getTimestampMillis(cachedConv?.createdAt, msg.createdAtMs),
+              updatedAtMs: getTimestampMillis(cachedConv?.updatedAt, msg.createdAtMs),
+            },
+            message: {
+              id: msg.id,
+              role: msg.role,
+              content: msg.content,
+              clientTimestampMs: msg.createdAtMs,
+            },
+          });
+
+          let firestoreOk = false;
+          if (!isFirestoreQuotaBlocked('write')) {
+            await enqueueConversationWrite(uid, mut.conversationId, async () => {
+              const serverStatus = await checkParentConversationExistsOnServer(
+                uid,
+                mut.conversationId,
+                false
+              );
+              if (serverStatus === 'offline') {
+                throw new Error('offline');
+              }
+              if (serverStatus === 'missing') {
+                await createParentConversationOnServer({
+                  uid,
+                  conversationId: mut.conversationId,
+                  title: resolvedTitle,
+                  categoryId: resolvedCategory,
+                  initialMessageCount: 1,
+                });
+              }
+              const convRef = doc(db, 'conversations', mut.conversationId);
+              const msgRef = doc(db, 'conversations', mut.conversationId, 'messages', msg.id);
+              const batch = writeBatch(db);
+              batch.update(convRef, {
+                title: resolvedTitle,
+                messageCount: Math.min(
+                  Math.max(mut.payload.messageCount ?? 1, cachedConv?.messageCount ?? 1),
+                  BLUEPRINT_LIMITS.MESSAGE_COUNT_MAX
+                ),
+                updatedAt: serverTimestamp(),
+              });
+              batch.set(msgRef, {
+                id: msg.id,
+                conversationId: mut.conversationId,
+                userId: uid,
+                role: msg.role,
+                content: sanitizeString(msg.content, BLUEPRINT_LIMITS.MESSAGE_CONTENT_MAX, '...'),
+                createdAt: serverTimestamp(),
+              });
+              await withFirestoreTimeout(batch.commit(), 8500, 'write');
+              firestoreOk = true;
+            });
+          }
+
+          if (firestoreOk || (isFirestoreQuotaBlocked('write') && sqlOk)) {
+            await removeOfflineMutation(uid, mut.mutationId);
+            syncedCount += 1;
+          }
+        } else if (mut.type === 'rename_conversation' && mut.payload.title) {
+          const sqlOk = await syncConversationSql(
+            `/api/conversations/${encodeURIComponent(mut.conversationId)}`,
+            'PATCH',
+            { title: mut.payload.title }
+          );
+          let firestoreOk = false;
+          if (!isFirestoreQuotaBlocked('write')) {
+            const status = await checkParentConversationExistsOnServer(uid, mut.conversationId);
+            if (status === 'exists') {
+              await withFirestoreTimeout(
+                updateDoc(doc(db, 'conversations', mut.conversationId), {
+                  title: mut.payload.title,
+                  updatedAt: serverTimestamp(),
+                }),
+                8000,
+                'write'
+              );
+              firestoreOk = true;
+            } else if (status === 'missing') {
+              firestoreOk = true;
+            }
+          }
+          if (firestoreOk || (isFirestoreQuotaBlocked('write') && sqlOk)) {
+            await removeOfflineMutation(uid, mut.mutationId);
+            syncedCount += 1;
+          }
+        } else if (mut.type === 'delete_conversation') {
+          const sqlOk = await syncConversationSql(
+            `/api/conversations/${encodeURIComponent(mut.conversationId)}`,
+            'DELETE'
+          );
+          let firestoreOk = false;
+          if (!isFirestoreQuotaBlocked('write') && !isFirestoreQuotaBlocked('read')) {
+            await deleteConversation(uid, mut.conversationId);
+            firestoreOk = true;
+          }
+          if (firestoreOk || (isFirestoreQuotaBlocked('write') && sqlOk)) {
+            await removeOfflineMutation(uid, mut.mutationId);
+            syncedCount += 1;
+          }
+        } else {
+          await removeOfflineMutation(uid, mut.mutationId);
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        await markOfflineMutationAttempted(uid, mut.mutationId, errMsg);
+        if (isTransientNetworkError(err) || errMsg === 'offline') {
+          break;
+        }
+      }
+    }
+
+    const remaining = await listPendingOfflineMutations(uid);
+    return { syncedCount, remainingCount: remaining.length };
+  })().finally(() => {
+    if (activeOfflineSyncRuns.get(uid) === run) {
+      activeOfflineSyncRuns.delete(uid);
+    }
+  });
+
+  activeOfflineSyncRuns.set(uid, run);
+  return run;
 }

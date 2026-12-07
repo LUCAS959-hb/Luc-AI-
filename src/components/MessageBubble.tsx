@@ -8,6 +8,7 @@ import 'katex/contrib/mhchem';
 import {
   Check,
   Copy,
+  Cpu,
   FileDown,
   FileText,
   Image as ImageIcon,
@@ -20,6 +21,7 @@ import {
   ThumbsUp,
   Volume2,
 } from 'lucide-react';
+import { parseOfflineLocalAiTag } from '../lib/localAiModels';
 import {
   latexToReadablePlainText,
   preprocessMarkdownAndMath,
@@ -115,6 +117,7 @@ interface MessageBubbleProps {
   onRateMessage?: (messageId: string, rating: 'up' | 'down' | null) => void;
   onUseImageAsReference?: (item: GeneratedAiImageItem, prompt: string) => void;
   onRegenerateAiImage?: (meta: AiImageMessageMeta) => void;
+  onDeleteAiImageBatch?: (batchId: string) => void;
   onRegenerateAiVideo?: (meta: AiVideoMessageMeta) => void;
   onExportPdf?: (content: string) => void;
   onPreviewPdf?: (payload: {
@@ -193,7 +196,8 @@ function parseContentSegments(rawContent: string): ContentSegment[] {
 }
 
 function getCleanPlainText(rawContent: string): string {
-  const withoutBlocks = rawContent
+  const { body } = parseOfflineLocalAiTag(rawContent);
+  const withoutBlocks = body
     .replace(/```luc-ai-image\s*\n([\s\S]*?)```/g, (_full, jsonStr: string) => {
       try {
         const parsed = JSON.parse(jsonStr) as AiImageMessageMeta;
@@ -275,6 +279,7 @@ function MessageBubbleComponent({
   onRateMessage,
   onUseImageAsReference,
   onRegenerateAiImage,
+  onDeleteAiImageBatch,
   onRegenerateAiVideo,
   onExportPdf,
   onPreviewPdf,
@@ -288,10 +293,17 @@ function MessageBubbleComponent({
     setRating(readStoredRating(messageId));
   }, [messageId]);
 
+  const localAiMeta = useMemo(() => {
+    if (role !== 'model') {
+      return { isLocalOffline: false, modelLabel: null, body: content };
+    }
+    return parseOfflineLocalAiTag(content);
+  }, [content, role]);
+
   const segments = useMemo(() => {
     if (role === 'user') return [{ type: 'markdown' as const, text: content }];
-    return parseContentSegments(content);
-  }, [content, role]);
+    return parseContentSegments(localAiMeta.body);
+  }, [content, localAiMeta.body, role]);
 
   const hasVisual = segments.some(
     (s) => s.type === 'visual' || s.type === 'ai-image' || s.type === 'ai-video' || s.type === 'pdf'
@@ -401,7 +413,16 @@ function MessageBubbleComponent({
 
   return (
     <article className="w-full min-w-0 py-1 luc-animate-in">
-      {isStreaming && (
+      {localAiMeta.isLocalOffline && (
+        <div className="flex items-center gap-1.5 mb-2 text-xs font-medium text-amber-700 dark:text-amber-300">
+          <Cpu className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            IA Local (On-Device) · {localAiMeta.modelLabel || 'Modelo offline'} · Gerado sem Internet
+          </span>
+        </div>
+      )}
+
+      {isStreaming && !localAiMeta.isLocalOffline && (
         <div className="flex items-center gap-2 mb-2">
           <LucLogo size={18} className="shrink-0" />
           <span className="font-display text-xs font-semibold text-indigo-600 dark:text-teal-300">
@@ -423,6 +444,7 @@ function MessageBubbleComponent({
               meta={seg.meta}
               onUseAsReference={onUseImageAsReference}
               onRegenerate={onRegenerateAiImage}
+              onDeleteBatch={onDeleteAiImageBatch}
             />
           ) : seg.type === 'ai-video' ? (
             <GeneratedVideoCard

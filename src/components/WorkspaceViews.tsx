@@ -444,6 +444,7 @@ export function ImagesGalleryModal({
   const [loadingAi, setLoadingAi] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [styleFilter, setStyleFilter] = useState<'all' | AiImageStyleId>('all');
+  const [deletedBatchIds, setDeletedBatchIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (!isOpen || !uid) return;
@@ -497,8 +498,10 @@ export function ImagesGalleryModal({
       });
     }
 
-    return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-  }, [aiBatches, cloudImageRecords]);
+    return Array.from(map.values())
+      .filter((entry) => !deletedBatchIds.has(entry.id))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }, [aiBatches, cloudImageRecords, deletedBatchIds]);
 
   const filteredAiEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -714,6 +717,11 @@ export function ImagesGalleryModal({
                       batch={entry.localBatch}
                       cloudRecord={entry.cloudRecord}
                       onDeleteBatch={(id) => {
+                        setDeletedBatchIds((prev) => {
+                          const next = new Set(prev);
+                          next.add(id);
+                          return next;
+                        });
                         void deleteAiImageBatch(uid, id);
                         onDeleteCloudImageRecord?.(id);
                       }}

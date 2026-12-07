@@ -91,6 +91,7 @@ interface ActiveJobRuntime {
 }
 
 const activeJobRuntimes = new Map<string, ActiveJobRuntime>();
+const inFlightVideoRetries = new Set<string>();
 
 function resolveConfinedVideoPath(fileName: string): string {
   const safeName = path.basename(fileName);
@@ -102,6 +103,16 @@ function resolveConfinedVideoPath(fileName: string): string {
     throw new Error('INVALID_VIDEO_PATH');
   }
   return resolved;
+}
+
+function getErrMsg(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === 'string') return rec.message;
+    if (typeof rec.error === 'string') return rec.error;
+  }
+  return String(err);
 }
 
 function extractNumericStatus(err: unknown): number | null {
@@ -120,7 +131,7 @@ function extractNumericStatus(err: unknown): number | null {
       }
     }
   }
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = getErrMsg(err);
   const httpMatch = /\b(400|401|402|403|404|408|409|422|429|500|502|503|504)\b/.exec(msg);
   return httpMatch ? Number(httpMatch[1]) : null;
 }
@@ -141,7 +152,7 @@ function extractRetryAfterSeconds(err: unknown): number | undefined {
       }
     }
   }
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = getErrMsg(err);
   const retryInSec = /retry\s+in\s+(\d+(?:\.\d+)?)s/i.exec(msg);
   if (retryInSec) {
     return Math.min(3600, Math.max(1, Math.ceil(Number(retryInSec[1]))));
@@ -154,7 +165,7 @@ export function isTransientVideoApiError(err: unknown): boolean {
   if (status !== null && [408, 429, 500, 502, 503, 504].includes(status)) {
     return true;
   }
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = getErrMsg(err).toLowerCase();
   return (
     msg.includes('econnreset') ||
     msg.includes('etimedout') ||
@@ -173,7 +184,7 @@ export function mapAiVideoErrorDetailed(
   preferredLanguage = 'pt'
 ): MappedVideoError {
   const isEn = preferredLanguage.toLowerCase().startsWith('en');
-  const rawMessage = err instanceof Error ? err.message : String(err);
+  const rawMessage = getErrMsg(err);
   const lower = rawMessage.toLowerCase();
   const numericStatus = extractNumericStatus(err);
   const retryAfterSeconds = extractRetryAfterSeconds(err);
@@ -198,6 +209,7 @@ export function mapAiVideoErrorDetailed(
   if (
     lower.includes('free_tier') ||
     lower.includes('billing') ||
+    lower.includes('budget_exceeded') ||
     lower.includes('paid') ||
     lower.includes('limit: 0') ||
     numericStatus === 402
@@ -234,7 +246,9 @@ export function mapAiVideoErrorDetailed(
     numericStatus === 429 ||
     lower.includes('resource_exhausted') ||
     lower.includes('quota') ||
-    lower.includes('rate limit')
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('too many requests')
   ) {
     return {
       status: 429,
@@ -641,7 +655,12 @@ async function processVideoJobWorker(params: {
         break;
       }
       if (upstreamStatus === 'failed') {
-        throw new Error(statusResult?.errorMessage || 'Upstream video job failed');
+        const upstreamErr = new Error(
+          statusResult?.errorMessage || 'Upstream video job failed'
+        ) as Error & { status?: number; code?: string };
+        if (statusResult?.errorStatus) upstreamErr.status = statusResult.errorStatus;
+        if (statusResult?.errorCode) upstreamErr.code = statusResult.errorCode;
+        throw upstreamErr;
       }
       if (upstreamStatus === 'cancelled') {
         await setStage('cancelled', { canCancel: false, canRetry: true });
@@ -862,60 +881,71 @@ export async function retryOrResumeVideoJob(params: {
   getClient: (apiKey: string) => GoogleGenAI;
   preferredLanguage?: string;
 }) {
-  const row = await getVideoJobByIdForUser(params.jobId, params.userId);
-  if (!row) return { kind: 'not_found' as const };
-
-  if (row.status === 'completed') {
-    return { kind: 'already_completed' as const, job: serializeVideoJobRow(row) };
-  }
-
-  if (
-    row.status !== 'failed' &&
-    row.status !== 'cancelled' &&
-    !activeJobRuntimes.has(row.jobId)
-  ) {
-    // Active row without live worker (e.g. after server restart) -> resume!
-  } else if (row.status !== 'failed' && row.status !== 'cancelled') {
+  if (inFlightVideoRetries.has(params.jobId)) {
+    const row = await getVideoJobByIdForUser(params.jobId, params.userId);
+    if (!row) return { kind: 'not_found' as const };
     return { kind: 'still_running' as const, job: serializeVideoJobRow(row) };
   }
 
-  if (row.hasReferenceImage && !row.externalInteractionId) {
-    return {
-      kind: 'needs_reference_reupload' as const,
-      error:
-        'Esta tarefa usava uma imagem inicial e ainda não tinha iniciado no servidor remoto. Reenvia a imagem para tentar novamente.',
-    };
-  }
+  inFlightVideoRetries.add(params.jobId);
+  try {
+    const row = await getVideoJobByIdForUser(params.jobId, params.userId);
+    if (!row) return { kind: 'not_found' as const };
 
-  const lang = params.preferredLanguage || row.preferredLanguage || 'pt';
-  const nextStatus: VideoJobStatus = row.externalInteractionId ? 'generating' : 'queued';
-  const updated =
-    (await updateVideoJobRecord(row.jobId, params.userId, {
-      status: nextStatus,
-      stageLabel: getStageLabelForStatus(nextStatus, lang),
-      errorCode: null,
-      errorMessage: null,
-      retryCount: row.externalInteractionId ? row.retryCount : (row.retryCount ?? 0) + 1,
-      canCancel: true,
-      canRetry: false,
-    })) ?? row;
+    if (row.status === 'completed') {
+      return { kind: 'already_completed' as const, job: serializeVideoJobRow(row) };
+    }
 
-  queueMicrotask(() => {
-    void processVideoJobWorker({
-      jobId: row.jobId,
-      userId: params.userId,
-      apiKey: params.apiKey,
-      getClient: params.getClient,
-      preferredLanguage: lang,
-      referenceImage: null,
+    if (
+      row.status !== 'failed' &&
+      row.status !== 'cancelled' &&
+      !activeJobRuntimes.has(row.jobId)
+    ) {
+      // Active row without live worker (e.g. after server restart) -> resume!
+    } else if (row.status !== 'failed' && row.status !== 'cancelled') {
+      return { kind: 'still_running' as const, job: serializeVideoJobRow(row) };
+    }
+
+    if (row.hasReferenceImage && !row.externalInteractionId) {
+      return {
+        kind: 'needs_reference_reupload' as const,
+        error:
+          'Esta tarefa usava uma imagem inicial e ainda não tinha iniciado no servidor remoto. Reenvia a imagem para tentar novamente.',
+      };
+    }
+
+    const lang = params.preferredLanguage || row.preferredLanguage || 'pt';
+    const nextStatus: VideoJobStatus = row.externalInteractionId ? 'generating' : 'queued';
+    const updated =
+      (await updateVideoJobRecord(row.jobId, params.userId, {
+        status: nextStatus,
+        stageLabel: getStageLabelForStatus(nextStatus, lang),
+        errorCode: null,
+        errorMessage: null,
+        retryCount: row.externalInteractionId ? row.retryCount : (row.retryCount ?? 0) + 1,
+        canCancel: true,
+        canRetry: false,
+      })) ?? row;
+
+    queueMicrotask(() => {
+      void processVideoJobWorker({
+        jobId: row.jobId,
+        userId: params.userId,
+        apiKey: params.apiKey,
+        getClient: params.getClient,
+        preferredLanguage: lang,
+        referenceImage: null,
+      });
     });
-  });
 
-  return {
-    kind: 'resumed' as const,
-    consumedNewQuota: !row.externalInteractionId,
-    job: serializeVideoJobRow(updated),
-  };
+    return {
+      kind: 'resumed' as const,
+      consumedNewQuota: !row.externalInteractionId,
+      job: serializeVideoJobRow(updated),
+    };
+  } finally {
+    inFlightVideoRetries.delete(params.jobId);
+  }
 }
 
 export async function cancelVideoJobForUser(params: {

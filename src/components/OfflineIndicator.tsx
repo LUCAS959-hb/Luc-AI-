@@ -1,8 +1,18 @@
-import React from 'react';
-import { useOnlineStatus } from '../hooks/usePWAInstall';
+import React, { useEffect, useState } from 'react';
+import { WifiOff } from 'lucide-react';
+import { getLocalAiSnapshot, subscribeLocalAiStatus } from '../lib/localAiService';
+import { useConnectivityStatus } from '../lib/offlineConnectivity';
 
 export const OfflineIndicator: React.FC = () => {
-  const isOnline = useOnlineStatus();
+  const { isOnline } = useConnectivityStatus();
+  const [hasModel, setHasModel] = useState(() => Boolean(getLocalAiSnapshot().downloadedModelKey));
+
+  useEffect(() => {
+    setHasModel(Boolean(getLocalAiSnapshot().downloadedModelKey));
+    return subscribeLocalAiStatus(() => {
+      setHasModel(Boolean(getLocalAiSnapshot().downloadedModelKey));
+    });
+  }, []);
 
   if (isOnline) return null;
 
@@ -10,10 +20,14 @@ export const OfflineIndicator: React.FC = () => {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-20 left-4 z-50 pointer-events-none flex items-center gap-2 rounded-full bg-amber-500/95 px-3.5 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-sm"
+      className="fixed bottom-4 left-4 z-50 pointer-events-none flex items-center gap-2 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-medium text-white shadow-lg"
     >
-      <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
-      <span>Modo Offline — A usar dados em cache local</span>
+      <WifiOff className="w-3.5 h-3.5 shrink-0" />
+      <span>
+        {hasModel
+          ? 'Modo Offline — IA local pronta no dispositivo'
+          : 'Sem Internet — Modelo offline não instalado'}
+      </span>
     </div>
   );
 };

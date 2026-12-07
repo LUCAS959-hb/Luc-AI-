@@ -210,6 +210,49 @@ function mapQualityForOpenAiModel(
   return resolution === '2K' || resolution === '4K' || highQuality ? 'hd' : 'standard';
 }
 
+async function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchOpenAiWithRetry(
+  url: string,
+  buildInit: () => RequestInit,
+  maxRetries = 1
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const resp = await fetch(url, buildInit());
+      if (
+        attempt < maxRetries &&
+        (resp.status === 429 || resp.status === 500 || resp.status === 502 || resp.status === 503 || resp.status === 504)
+      ) {
+        const raRaw = resp.headers.get('retry-after');
+        const raSec = raRaw ? Number.parseInt(raRaw, 10) : NaN;
+        const waitMs = Number.isFinite(raSec) && raSec > 0 ? Math.min(3500, raSec * 1000) : 1200 * (attempt + 1);
+        await sleepMs(waitMs);
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      lastErr = err;
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      const transient =
+        msg.includes('econnreset') ||
+        msg.includes('etimedout') ||
+        msg.includes('socket hang up') ||
+        msg.includes('fetch failed') ||
+        msg.includes('network');
+      if (attempt < maxRetries && transient) {
+        await sleepMs(1000 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr ?? new Error('OPENAI_REQUEST_FAILED');
+}
+
 export async function generateOrEditWithOpenAi(params: {
   openAiKey: string;
   prompt: string;
@@ -273,28 +316,33 @@ export async function generateOrEditWithOpenAi(params: {
         : 'png';
 
     const editSingle = async (idx: number) => {
-      const form = new FormData();
-      form.append('model', selectedModel!);
-      form.append('prompt', params.buildPromptForIndex(idx).slice(0, 32000));
-      form.append(
-        'image',
-        new Blob([refBuf], { type: params.referenceImage!.mimeType }),
-        `reference.${ext}`
-      );
-      form.append('size', size);
-      form.append('quality', quality);
-      if (isGptImageModel(selectedModel!)) {
-        form.append('output_format', 'png');
-      }
-
-      const resp = await fetch('https://api.openai.com/v1/images/edits', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.openAiKey}`,
+      const resp = await fetchOpenAiWithRetry(
+        'https://api.openai.com/v1/images/edits',
+        () => {
+          const form = new FormData();
+          form.append('model', selectedModel!);
+          form.append('prompt', params.buildPromptForIndex(idx).slice(0, 32000));
+          form.append(
+            'image',
+            new Blob([refBuf], { type: params.referenceImage!.mimeType }),
+            `reference.${ext}`
+          );
+          form.append('size', size);
+          form.append('quality', quality);
+          if (isGptImageModel(selectedModel!)) {
+            form.append('output_format', 'png');
+          }
+          return {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${params.openAiKey}`,
+            },
+            signal: AbortSignal.timeout(timeoutMs),
+            body: form,
+          };
         },
-        signal: AbortSignal.timeout(timeoutMs),
-        body: form,
-      });
+        1
+      );
 
       const data = (await resp.json()) as {
         data?: Array<{ b64_json?: string; url?: string }>;
@@ -336,22 +384,26 @@ export async function generateOrEditWithOpenAi(params: {
 
   // OpenAI /v1/images/generations
   if (isGptImageModel(selectedModel)) {
-    const resp = await fetch('https://api.openai.com/v1/images/generations', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.openAiKey}`,
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-      body: JSON.stringify({
-        model: selectedModel,
-        prompt: params.buildPromptForIndex(0).slice(0, 32000),
-        n: params.count,
-        size,
-        quality,
-        output_format: 'png',
+    const resp = await fetchOpenAiWithRetry(
+      'https://api.openai.com/v1/images/generations',
+      () => ({
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.openAiKey}`,
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          model: selectedModel,
+          prompt: params.buildPromptForIndex(0).slice(0, 32000),
+          n: params.count,
+          size,
+          quality,
+          output_format: 'png',
+        }),
       }),
-    });
+      1
+    );
 
     const data = (await resp.json()) as {
       data?: Array<{ b64_json?: string }>;
@@ -384,22 +436,26 @@ export async function generateOrEditWithOpenAi(params: {
 
   // Legacy dall-e-3 (supports n=1 per request)
   const genDallE = async (idx: number) => {
-    const resp = await fetch('https://api.openai.com/v1/images/generations', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.openAiKey}`,
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-      body: JSON.stringify({
-        model: selectedModel,
-        prompt: params.buildPromptForIndex(idx).slice(0, 3900),
-        n: 1,
-        size,
-        quality,
-        response_format: 'b64_json',
+    const resp = await fetchOpenAiWithRetry(
+      'https://api.openai.com/v1/images/generations',
+      () => ({
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.openAiKey}`,
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          model: selectedModel,
+          prompt: params.buildPromptForIndex(idx).slice(0, 3900),
+          n: 1,
+          size,
+          quality,
+          response_format: 'b64_json',
+        }),
       }),
-    });
+      1
+    );
     const data = (await resp.json()) as {
       data?: Array<{ b64_json?: string }>;
       error?: { message?: string };

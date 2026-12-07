@@ -78,6 +78,34 @@ export default defineConfig(() => {
                 },
               },
             },
+            {
+              urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/(?:@huggingface\/transformers|onnxruntime-web)@.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'luc-ai-cdn-runtime-v1',
+                expiration: {
+                  maxEntries: 24,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^https:\/\/(?:huggingface\.co|cdn-lfs[^.]*\.hf\.co)\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'luc-ai-hf-models-v1',
+                expiration: {
+                  maxEntries: 40,
+                  maxAgeSeconds: 60 * 60 * 24 * 180,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
           ],
         },
         devOptions: {
@@ -116,6 +144,9 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },
+    },
+    worker: {
+      format: 'es',
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

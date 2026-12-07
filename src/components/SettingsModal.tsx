@@ -15,6 +15,7 @@ import {
   Bell,
   Camera,
   Check,
+  Cpu,
   Database,
   Download,
   Eye,
@@ -44,6 +45,7 @@ import {
   getUserCacheStats,
 } from '../lib/localCache';
 import { clearUserAiImageHistory } from '../lib/imageHistoryStore';
+import { OfflineAiSettingsSection } from './OfflineAiSettingsSection';
 import {
   AVAILABLE_VOICES,
   type AppSettings,
@@ -62,6 +64,7 @@ export type SettingsTabId =
   | 'notifications'
   | 'accessibility'
   | 'voice'
+  | 'offline'
   | 'privacy'
   | 'about';
 
@@ -76,6 +79,8 @@ interface SettingsModalProps {
   onProfileDisplayNameUpdated: (name: string) => void;
   onRequestSignOut: () => void;
   onClearActiveStateAfterDeleteAll: () => void;
+  onSyncPendingNow?: () => Promise<void>;
+  isSyncingPending?: boolean;
   onClose: () => void;
 }
 
@@ -119,6 +124,7 @@ const NAV_ITEMS: Array<{
   { id: 'notifications', label: 'Notificações', icon: Bell },
   { id: 'accessibility', label: 'Acessibilidade', icon: Eye },
   { id: 'voice', label: 'Voz e áudio', icon: Volume2 },
+  { id: 'offline', label: 'IA Offline', icon: Cpu },
   { id: 'privacy', label: 'Privacidade e dados', icon: Shield },
   { id: 'about', label: 'Sobre o LUC AI', icon: Info },
 ];
@@ -134,6 +140,8 @@ export function SettingsModal({
   onProfileDisplayNameUpdated,
   onRequestSignOut,
   onClearActiveStateAfterDeleteAll,
+  onSyncPendingNow,
+  isSyncingPending = false,
   onClose,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
@@ -1269,6 +1277,15 @@ export function SettingsModal({
                   </div>
                 </section>
               </div>
+            )}
+
+            {/* 5b. IA OFFLINE */}
+            {activeTab === 'offline' && (
+              <OfflineAiSettingsSection
+                uid={user.uid}
+                onSyncPendingNow={onSyncPendingNow}
+                isSyncingPending={isSyncingPending}
+              />
             )}
 
             {/* 6. PRIVACIDADE E DADOS */}

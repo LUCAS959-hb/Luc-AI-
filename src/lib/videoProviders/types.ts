@@ -51,6 +51,8 @@ export interface VideoProviderStatusResult {
   progress?: number | null;
   output?: VideoProviderOutput | null;
   errorMessage?: string;
+  errorStatus?: number;
+  errorCode?: string;
 }
 
 export interface VideoProvider {
