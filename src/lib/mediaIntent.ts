@@ -1,5 +1,6 @@
 import type {
   AiImageAspectRatio,
+  AiImageCount,
   AiImageStyleId,
   AiVideoAspectRatio,
   PdfDocumentType,
@@ -9,6 +10,7 @@ export interface DetectedChatMediaIntent {
   kind: 'text' | 'diagram' | 'image' | 'video' | 'pdf';
   inferredImageStyle?: AiImageStyleId;
   inferredImageAspect?: AiImageAspectRatio;
+  inferredImageCount?: AiImageCount;
   inferredVideoAspect?: AiVideoAspectRatio;
   inferredDocumentType?: PdfDocumentType;
 }
@@ -21,6 +23,12 @@ const EXPLANATION_OR_CODE_GUARD =
 
 const TEXT_DELIVERABLE_GUARD =
   /\b(?:legenda|legendas|resumo|resumos|descri[çc][aã]o|descri[çc][oõ]es|t[ií]tulo|t[ií]tulos|hashtag|hashtags|roteiro|gui[aã]o|artigo|ensaio|reda[çc][aã]o|poema|hist[oó]ria|conto|prompt|prompts|c[oó]digo|html|css|svg|json|sql|tabela|lista|caption|captions|summary|description|script|article|essay|story|poem|code)\b/i;
+
+const TEXT_ABOUT_MEDIA_GUARD =
+  /\b(?:legenda|legendas|prompt|prompts|descri[çc][aã]o|t[ií]tulo|hashtag|roteiro|gui[aã]o|caption|description|title)\s+(?:para|da|de|do|about|for)\s+(?:esta\s+|essa\s+|uma?\s+|a\s+|o\s+)?(?:imagem|foto|fotografia|v[ií]deo|image|photo|video)\b/i;
+
+const EXPLICIT_MEDIA_REQUEST_VERB =
+  /^(?:por\s+favor[,]?\s*|please[,]?\s*)?(?:gera(?:-me)?|gerar|cria(?:-me)?|criar|desenha(?:-me)?|desenhar|faz(?:-me)?|fazer|produz(?:-me)?|produzir|pinta(?:-me)?|pintar|ilustra(?:-me)?|ilustrar|renderiza(?:-me)?|renderizar|generate|create|draw|make|paint|render|illustrate|crea|crear|genera|dibuja)\b/i;
 
 const NEGATED_INTENT_GUARD =
   /\b(n[aã]o\s+(?:cries|geres|fa[çc]as|desenhes|produzas)|don't\s+(?:create|generate|make|draw)|no\s+(?:generes|crees)|ne\s+(?:cr[eé]e|g[eé]n[eè]re)\s+pas)\b/i;
@@ -78,17 +86,17 @@ function inferImageStyle(text: string): AiImageStyleId | undefined {
   if (/\barquitetura\b|\bedif[ií]cio\b|\bfachada\b|\binteriores\b/.test(lower)) {
     return 'architecture';
   }
-  if (/\bcinematogr[aá]fic|\bcinema\b|\bfilme\b|\bcinematic\b/.test(lower)) {
+  if (/\bcinematogr[aá]fic[ao]?s?\b|\bcinema\b|\bfilme\b|\bcinematic\b/.test(lower)) {
     return 'cinematic';
   }
-  if (/\bretrato\b|\bportrait\b/.test(lower)) return 'portrait';
-  if (/\bdesenho\b|\bilustra[çc][aã]o\b|\baquarela\b|\bpintura\b|\bcartoon\b/.test(lower)) {
+  if (/\bretratos?\b|\bportraits?\b/.test(lower)) return 'portrait';
+  if (/\bdesenhos?\b|\bilustra[çc][aãoõ]e?s?\b|\baquarela\b|\bpinturas?\b|\bcartoon\b/.test(lower)) {
     return 'illustration';
   }
   if (/\barte\s+digital\b|\bdigital\s+art\b|\bconceitual\b/.test(lower)) {
     return 'digital-art';
   }
-  if (/\brealista\b|\bfotorrealista\b|\bfoto(?:grafia)?\b|\bphoto\b|\brealistic\b/.test(lower)) {
+  if (/\brealistas?\b|\bfotorrealistas?\b|\bfoto(?:grafia)?s?\b|\bphotos?\b|\brealistic\b/.test(lower)) {
     return 'photorealistic';
   }
   return undefined;
@@ -106,6 +114,25 @@ function inferImageAspect(text: string): AiImageAspectRatio | undefined {
     return '1:1';
   }
   return undefined;
+}
+
+function inferImageCount(text: string): AiImageCount {
+  const lower = text.toLowerCase();
+  if (
+    /\b(?:4|quatro|four)\s+(?:imagens|fotos|varia[çc][oõ]es|ilustra[çc][oõ]es|op[çc][oõ]es|images|photos)\b/.test(
+      lower
+    )
+  ) {
+    return 4;
+  }
+  if (
+    /\b(?:2|duas|dois|two)\s+(?:imagens|fotos|varia[çc][oõ]es|ilustra[çc][oõ]es|op[çc][oõ]es|images|photos)\b/.test(
+      lower
+    )
+  ) {
+    return 2;
+  }
+  return 1;
 }
 
 function inferVideoAspect(text: string): AiVideoAspectRatio | undefined {
@@ -138,7 +165,12 @@ export function detectChatMediaIntent(text: string): DetectedChatMediaIntent {
     }
   }
 
-  if (EXPLANATION_OR_CODE_GUARD.test(trimmed) || TEXT_DELIVERABLE_GUARD.test(trimmed)) {
+  if (EXPLANATION_OR_CODE_GUARD.test(trimmed) || TEXT_ABOUT_MEDIA_GUARD.test(trimmed)) {
+    return { kind: 'text' };
+  }
+
+  const hasExplicitVisualVerb = EXPLICIT_MEDIA_REQUEST_VERB.test(trimmed);
+  if (!hasExplicitVisualVerb && TEXT_DELIVERABLE_GUARD.test(trimmed)) {
     return { kind: 'text' };
   }
 
@@ -158,6 +190,7 @@ export function detectChatMediaIntent(text: string): DetectedChatMediaIntent {
       kind: 'image',
       inferredImageStyle: inferImageStyle(trimmed),
       inferredImageAspect: inferImageAspect(trimmed),
+      inferredImageCount: inferImageCount(trimmed),
     };
   }
 

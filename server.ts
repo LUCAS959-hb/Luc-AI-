@@ -66,6 +66,14 @@ import {
   retryOrResumeVideoJob,
   serializeVideoJobRow,
 } from './src/lib/videoJobManager.ts';
+import {
+  classifyGeminiError,
+  extractRetryAfterSeconds as extractControllerRetryAfterSeconds,
+  extractUpstreamHttpStatus as extractControllerHttpStatus,
+  formatGeminiErrorMessage,
+  geminiController,
+  type QuotaFailureCause,
+} from './src/lib/geminiRateController.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -79,6 +87,7 @@ const TTS_GEMINI_MODEL = 'gemini-3.8-flash-lite-tts';
 const TRANSCRIBE_GEMINI_MODEL = 'gemini-3.5-transcribe';
 const AI_IMAGE_PRIMARY_MODEL = 'gemini-3.1-flash-lite-image';
 const AI_IMAGE_HQ_MODEL = 'gemini-nano-banana-2.1';
+const AI_IMAGE_PRO_FALLBACK_MODEL = 'gemini-3-pro-image';
 const AI_IMAGE_HOURLY_LIMIT = 20;
 const AI_IMAGE_DAILY_LIMIT = 50;
 const AI_IMAGE_DAILY_COST_BUDGET = 120;
@@ -88,17 +97,28 @@ const AI_VIDEO_DAILY_LIMIT = 15;
 const AI_VIDEO_DAILY_COST_BUDGET = 180;
 const IMAGE_URL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_STORED_IMAGES = 300;
-const MAX_CONTEXT_MESSAGES = 8;
-const MAX_ROADMAP_CACHE_SIZE = 100;
-const MAX_VISUAL_CACHE_SIZE = 40;
-const TOTAL_CHAT_DEADLINE_MS = 55_000;
-const FIRST_CHUNK_TIMEOUT_MS = 7_500;
+const MAX_CONTEXT_MESSAGES = 6;
+const MAX_ROADMAP_CACHE_SIZE = 200;
+const MAX_VISUAL_CACHE_SIZE = 80;
+const MAX_ENHANCE_CACHE_SIZE = 150;
+const MAX_TTS_CACHE_SIZE = 60;
+const TOTAL_CHAT_DEADLINE_MS = 60_000;
+const FIRST_CHUNK_TIMEOUT_MS = 9_000;
 const FALLBACK_FIRST_CHUNK_TIMEOUT_MS = 16_000;
-const STREAM_IDLE_TIMEOUT_MS = 15_000;
-const GENERATE_TIMEOUT_MS = 18_000;
+const STREAM_IDLE_TIMEOUT_MS = 16_000;
+const GENERATE_TIMEOUT_MS = 22_000;
 const ALLOWED_VOICES = new Set(['Kore', 'Aoede', 'Charon', 'Fenrir', 'Puck']);
-let primaryQuotaBlockedUntil = 0;
-let fastLiteQuotaBlockedUntil = 0;
+const PROBE_MODELS_LIST = [
+  FALLBACK_GEMINI_MODEL,
+  PRIMARY_GEMINI_MODEL,
+  AI_IMAGE_PRIMARY_MODEL,
+  AI_IMAGE_HQ_MODEL,
+  AI_IMAGE_PRO_FALLBACK_MODEL,
+  TTS_GEMINI_MODEL,
+  TRANSCRIBE_GEMINI_MODEL,
+  LIVE_GEMINI_MODEL,
+];
+const MODEL_PROBE_TTL_MS = 5 * 60_000;
 
 const MEDIA_IMAGES_DIR = path.resolve(os.tmpdir(), 'luc-ai-media', 'images');
 try {
@@ -112,6 +132,24 @@ const MEDIA_SIGNING_SECRET =
 
 const roadmapCache = new Map<string, unknown>();
 const visualCache = new Map<string, unknown>();
+const enhancePromptCache = new Map<string, string>();
+const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
+const inFlightRoadmapPromises = new Map<string, Promise<Record<string, unknown>>>();
+const inFlightVisualPromises = new Map<string, Promise<Record<string, unknown>>>();
+
+interface ModelProbeEntry {
+  available: boolean;
+  status: number;
+  checkedAt: number;
+  reason?: string;
+}
+
+let cachedModelProbe: {
+  checkedAt: number;
+  models: Record<string, ModelProbeEntry>;
+} | null = null;
+let inFlightModelProbe: Promise<Record<string, ModelProbeEntry>> | null = null;
+
 const verifiedTokenCache = new Map<
   string,
   { uid: string; email?: string; emailVerified: boolean; expiresAt: number }
@@ -433,6 +471,7 @@ function buildSystemInstruction(
     responseLanguageMode?: string;
     responseStyle?: string;
     customInstructions?: string;
+    needsDetailedFormatting?: boolean;
   }
 ): string {
   const categoryPrompt = CATEGORY_INSTRUCTIONS[categoryId] ?? CATEGORY_INSTRUCTIONS.general;
@@ -443,27 +482,34 @@ function buildSystemInstruction(
 
   const languageRule =
     options?.responseLanguageMode && options.responseLanguageMode !== 'auto'
-      ? `IDIOMA OBRIGATÓRIO: Responde EXCLUSIVAMENTE em ${targetLangLabel} do início ao fim (títulos, subtítulos, explicações, exemplos e conclusões). Nunca mudes automaticamente para outro idioma sem pedido explícito do utilizador.`
-      : `IDIOMA OBRIGATÓRIO: O idioma desta conversa é ${targetLangLabel}. Mantém EXCLUSIVAMENTE ${targetLangLabel} em toda a resposta (títulos, subtítulos, explicações, exemplos e conclusões), sem mudar para outro idioma nem misturar línguas sem pedido explícito.`;
+      ? `IDIOMA: Responde EXCLUSIVAMENTE em ${targetLangLabel} do início ao fim.`
+      : `IDIOMA: Responde EXCLUSIVAMENTE em ${targetLangLabel} (sem misturar idiomas).`;
 
   const styleHint =
     options?.responseStyle === 'concise'
-      ? 'ESTILO: Conciso e objetivo (2 a 5 frases diretas, mantendo rigor nas fórmulas).'
+      ? 'ESTILO: Conciso e direto (2 a 5 frases).'
       : options?.responseStyle === 'detailed'
-        ? 'ESTILO: Explicação completa, didática e bem estruturada com passo a passo e exemplos claros, sem repetições.'
-        : 'ESTILO: Claro, organizado e direto, aprofundando passo a passo sempre que o tema exigir rigor educativo.';
+        ? 'ESTILO: Completo, didático e bem estruturado com exemplos claros.'
+        : 'ESTILO: Claro, natural e organizado.';
 
-  const formattingAndStemRules = [
-    'REGRAS OBRIGATÓRIAS DE FORMATAÇÃO E RIGOR EDUCATIVO:',
-    '- Usa sempre LaTeX válido em Markdown para matemática: `$...$` dentro de frases (ex.: `$x = 6$`, `$f\'(x) = 6x + 5$`) e `$$...$$` em linhas próprias para equações principais, frações (`\\frac{a}{b}`), potências (`x^2`), raízes (`\\sqrt{x}`), derivadas, integrais (`\\int`), limites (`\\lim`), somatórios (`\\sum`) e matrizes (`\\begin{pmatrix}...\\end{pmatrix}`). Nunca deixes comandos LaTeX crus (`\\frac`, `\\sqrt`, `\\mathbf`, `\\Delta`) fora de `$...$` ou `$$...$$`.',
-    '- Para fórmulas e reações químicas/científicas, escreve índices, expoentes e setas corretamente (ex.: `6CO₂ + 6H₂O → C₆H₁₂O₆ + 6O₂` ou `$$\\ce{6CO2 + 6H2O -> C6H12O6 + 6O2}$$`).',
-    '- Em exercícios de Matemática, Física, Química e Biologia: distingue claramente Dados, Fórmula, Cálculos passo a passo e Resultado Final; verifica mentalmente todas as operações antes de responder e nunca inventes resultados.',
-    '- Usa Markdown limpo (títulos `##`/`###`, listas bem separadas, negrito moderado, tabelas e blocos de código quando úteis) sem duplicar símbolos nem juntar parágrafos sem espaçamento.',
-  ].join('\n');
+  const isStemOrStructured =
+    Boolean(studyLesson) ||
+    Boolean(options?.needsDetailedFormatting) ||
+    ['math', 'physics', 'chemistry', 'programming', 'studies'].includes(categoryId);
+
+  const formattingRule = isStemOrStructured
+    ? [
+        'FORMATAÇÃO E RIGOR:',
+        '- Usa LaTeX em Markdown para matemática (`$...$` inline e `$$...$$` em bloco, sem comandos LaTeX crus fora de `$`).',
+        '- Em Química usa índices/setas corretos (ex.: `6CO₂ + 6H₂O → C₆H₁₂O₆ + 6O₂`).',
+        '- Em exercícios exatos, mostra Dados, Fórmula, Passo a passo e Resultado verificado.',
+        '- Usa Markdown limpo (títulos, listas, código identificado e tabelas quando útil).',
+      ].join('\n')
+    : 'Usa Markdown limpo e bem estruturado quando ajudar a leitura.';
 
   const parts = [
     `És o LUC AI (criado por Lucas Lunguenda). ${categoryPrompt}`,
-    `${languageRule}\n${styleHint}\n${formattingAndStemRules}`,
+    `${languageRule}\n${styleHint}\n${formattingRule}`,
   ];
 
   if (options?.customInstructions?.trim()) {
@@ -476,9 +522,9 @@ function buildSystemInstruction(
     const levelLabel = LEVEL_LABELS[studyLesson.level] ?? 'Iniciante';
     parts.push(
       [
-        `AULA ORIENTADA (${studyLesson.disciplineTitle} · ${studyLesson.moduleTitle} · Nível ${levelLabel}) no idioma ${targetLangLabel}:`,
+        `AULA ORIENTADA (${studyLesson.disciplineTitle} · ${studyLesson.moduleTitle} · Nível ${levelLabel}) em ${targetLangLabel}:`,
         `Tema: ${studyLesson.subtopicTitle}${studyLesson.subtopicDescription ? ` — ${studyLesson.subtopicDescription}` : ''}`,
-        `Estrutura obrigatória em Markdown claro no idioma ${targetLangLabel}:`,
+        `Estrutura obrigatória em Markdown claro:`,
         `1. Resumo do Tema`,
         `2. Explicação Completa`,
         `3. Exemplos Práticos (2 exemplos claros)`,
@@ -491,48 +537,15 @@ function buildSystemInstruction(
 }
 
 function extractUpstreamHttpStatus(err: unknown): number | null {
-  if (typeof err === 'object' && err !== null) {
-    const rec = err as Record<string, unknown>;
-    if (typeof rec.status === 'number' && Number.isFinite(rec.status)) return rec.status;
-    if (typeof rec.code === 'number' && Number.isFinite(rec.code)) return rec.code;
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-  const match = /\b(400|401|402|403|404|408|422|429|500|502|503|504)\b/.exec(msg);
-  return match ? Number(match[1]) : null;
+  return extractControllerHttpStatus(err);
 }
 
 function extractRetryAfterSec(err: unknown): number | undefined {
-  if (typeof err === 'object' && err !== null) {
-    const rec = err as Record<string, unknown>;
-    const headers = rec.headers as Record<string, unknown> | undefined;
-    const raw = headers?.['retry-after'] ?? headers?.['Retry-After'] ?? rec.retryAfterSeconds;
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-      return Math.min(3600, Math.ceil(raw));
-    }
-    if (typeof raw === 'string') {
-      const parsed = Number.parseInt(raw.trim(), 10);
-      if (Number.isFinite(parsed) && parsed > 0) return Math.min(3600, parsed);
-    }
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-  const m = /retry\s+in\s+(\d+(?:\.\d+)?)s/i.exec(msg);
-  return m ? Math.min(3600, Math.max(1, Math.ceil(Number(m[1])))) : undefined;
+  return extractControllerRetryAfterSeconds(err);
 }
 
 function isTransientUpstreamError(err: unknown): boolean {
-  const status = extractUpstreamHttpStatus(err);
-  if (status !== null && [408, 429, 500, 502, 503, 504].includes(status)) {
-    return true;
-  }
-  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return (
-    lower.includes('econnreset') ||
-    lower.includes('etimedout') ||
-    lower.includes('eai_again') ||
-    lower.includes('socket hang up') ||
-    lower.includes('fetch failed') ||
-    lower.includes('temporarily unavailable')
-  );
+  return classifyGeminiError(err).retryable;
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
@@ -599,18 +612,8 @@ async function acquireUserChatSlot(
 }
 
 function isQuotaError(err: unknown): boolean {
-  const status = extractUpstreamHttpStatus(err);
-  if (status === 429) return true;
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const lower = rawMessage.toLowerCase();
-  return (
-    lower.includes('resource_exhausted') ||
-    lower.includes('resource-exhausted') ||
-    lower.includes('"code":429') ||
-    lower.includes('"code": 429') ||
-    lower.includes('too many requests') ||
-    lower.includes('quota')
-  );
+  const classified = classifyGeminiError(err);
+  return classified.errorCode === 'quota' || classified.errorCode === 'billing';
 }
 
 function sanitizeSafeErrorHint(rawMessage: string): string {
@@ -629,98 +632,11 @@ function mapGeminiErrorMessage(
 ): {
   status: number;
   message: string;
-  errorCode: 'quota' | 'timeout' | 'auth' | 'server';
+  errorCode: 'quota' | 'billing' | 'timeout' | 'auth' | 'validation' | 'server';
+  quotaCause: QuotaFailureCause;
   retryAfterSeconds?: number;
 } {
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const lower = rawMessage.toLowerCase();
-  const httpStatus = extractUpstreamHttpStatus(err);
-  const retryAfterSeconds = extractRetryAfterSec(err);
-
-  if (
-    httpStatus === 401 ||
-    httpStatus === 403 ||
-    lower.includes('permission_denied') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('api key')
-  ) {
-    return {
-      status: 503,
-      errorCode: 'auth',
-      message:
-        preferredLanguage === 'en'
-          ? `The AI service key or permissions need verification (${httpStatus ? `HTTP ${httpStatus}` : 'auth'}). Check Settings > Secrets.`
-          : `A chave ou permissões do serviço de IA precisam de verificação (${httpStatus ? `HTTP ${httpStatus}` : 'auth'}). Verifica Settings > Secrets.`,
-    };
-  }
-  if (isQuotaError(err)) {
-    const waitSec = retryAfterSeconds ?? 45;
-    return {
-      status: 429,
-      errorCode: 'quota',
-      retryAfterSeconds: waitSec,
-      message:
-        preferredLanguage === 'en'
-          ? `API rate/quota limit reached (HTTP 429). Please retry in ~${waitSec}s.`
-          : preferredLanguage === 'es'
-            ? `Límite temporal de solicitudes alcanzado (HTTP 429). Intenta nuevamente en ~${waitSec}s.`
-            : preferredLanguage === 'fr'
-              ? `Limite temporaire de requêtes atteinte (HTTP 429). Réessayez dans ~${waitSec}s.`
-              : `Limite temporário de pedidos da API atingido (HTTP 429). Tenta novamente em ~${waitSec}s.`,
-    };
-  }
-  if (httpStatus === 400 || lower.includes('invalid_argument')) {
-    const hint = sanitizeSafeErrorHint(rawMessage);
-    return {
-      status: 400,
-      errorCode: 'server',
-      message:
-        preferredLanguage === 'en'
-          ? `Invalid request payload (HTTP 400): ${hint}`
-          : `Pedido inválido enviado ao modelo (HTTP 400): ${hint}`,
-    };
-  }
-  if (lower.includes('timeout') || lower.includes('abort') || httpStatus === 408 || httpStatus === 504) {
-    return {
-      status: 504,
-      errorCode: 'timeout',
-      retryAfterSeconds: 8,
-      message:
-        preferredLanguage === 'en'
-          ? 'The AI model timed out before completing the response. Please try again.'
-          : 'O modelo de IA excedeu o tempo de resposta (${httpStatus ? `HTTP ${httpStatus}` : "timeout"}). Tenta novamente.'.replace('${httpStatus ? `HTTP ${httpStatus}` : "timeout"}', httpStatus ? `HTTP ${httpStatus}` : 'timeout'),
-    };
-  }
-  if (lower.includes('not_found') || httpStatus === 404) {
-    return {
-      status: 503,
-      errorCode: 'server',
-      message:
-        preferredLanguage === 'en'
-          ? 'The selected AI model endpoint returned HTTP 404 (unavailable). Try again shortly.'
-          : 'O modelo de IA solicitado devolveu HTTP 404 (indisponível). Tenta novamente dentro de instantes.',
-    };
-  }
-  if (httpStatus === 502 || httpStatus === 503 || isTransientUpstreamError(err)) {
-    return {
-      status: 503,
-      errorCode: 'server',
-      retryAfterSeconds: 10,
-      message:
-        preferredLanguage === 'en'
-          ? `Temporary upstream service interruption (${httpStatus ? `HTTP ${httpStatus}` : 'network'}). Please retry shortly.`
-          : `Interrupção temporária na comunicação com o modelo (${httpStatus ? `HTTP ${httpStatus}` : 'rede'}). Podes tentar novamente.`,
-    };
-  }
-  const safeDetail = sanitizeSafeErrorHint(rawMessage);
-  return {
-    status: httpStatus && httpStatus >= 400 ? httpStatus : 500,
-    errorCode: 'server',
-    message:
-      preferredLanguage === 'en'
-        ? `Could not complete request${safeDetail ? ` (${safeDetail})` : ''}. Please try again.`
-        : `Não foi possível concluir o pedido${safeDetail ? ` (${safeDetail})` : ''}. Podes tentar novamente.`,
-  };
+  return formatGeminiErrorMessage(classifyGeminiError(err), preferredLanguage);
 }
 
 function pruneImageQuotaBucket(uid: string, now = Date.now()): UserImageQuotaBucket {
@@ -978,6 +894,16 @@ function loadStoredImageMeta(imageId: string): StoredImageMeta | null {
   }
 }
 
+function stripImageCommandPrefix(rawPrompt: string): string {
+  const cleaned = rawPrompt
+    .replace(
+      /^(?:por\s+favor[,]?\s*|please[,]?\s*)?(?:gera(?:-me)?|cria(?:-me)?|desenha(?:-me)?|faz(?:-me)?|produz(?:-me)?|pinta(?:-me)?|ilustra(?:-me)?|renderiza(?:-me)?|generate|create|draw|make|paint|render|illustrate|crea|genera|dibuja)\s+(?:(?:uma|um|uns|umas|a|an|una|un|\d+)\s+)?(?:imagem|imagens|foto|fotografia|fotografias|retrato|ilustra[çc][aã]o|desenho|arte|pintura|image|images|photo|photograph|portrait|picture|imagen|im[aá]genes)(?:\s+(?:realista|fotorrealista|em\s+3d|3d|anime|cinematogr[aá]fic[ao]|art[ií]stic[ao]))?\s*(?:de|da|do|das|dos|com|sobre|showing|of|with|:|-)?\s*/i,
+      ''
+    )
+    .trim();
+  return cleaned.length >= 3 ? cleaned : rawPrompt.trim();
+}
+
 function buildPhotorealisticImagePrompt(
   userPrompt: string,
   style: string,
@@ -988,34 +914,35 @@ function buildPhotorealisticImagePrompt(
 ): string {
   const styleInstructions: Record<string, string> = {
     photorealistic:
-      'Ultra-realistic photograph, authentic natural lighting, subtle realistic shadows, lifelike surface micro-textures, sharp optical focus, natural lens depth of field, realistic color science, no CGI or plastic appearance.',
+      'Ultra-realistic photograph, authentic natural lighting, subtle realistic shadows, lifelike surface micro-textures, sharp optical focus, natural lens depth of field, realistic color science.',
     professional:
-      'Commercial studio photography and high-craft executive visual design, calibrated softbox lighting, crisp clean composition, refined brand-ready color grading, ultra-sharp foreground.',
+      'Commercial studio photography and refined executive visual craft, calibrated softbox lighting, crisp clean composition, refined color grading, sharp foreground.',
     cinematic:
-      'Cinematic film still, anamorphic lens perspective, atmospheric volumetric natural lighting, rich dynamic range, authentic film grain and realistic textures, dramatic yet lifelike framing.',
+      'Cinematic film still, anamorphic lens perspective, atmospheric volumetric natural lighting, rich dynamic range, authentic textures and dramatic natural framing.',
     portrait:
-      'Professional natural editorial portrait photography, 85mm prime lens, soft natural bokeh, authentic skin pores and natural light catchlights in eyes, lifelike expression and fabric detail.',
+      'Natural editorial portrait photography, 85mm prime lens, soft bokeh, authentic skin texture and eye catchlights, natural fabric detail.',
     'digital-art':
-      'High-craft modern digital art illustration, cohesive rich palette, expressive volumetric lighting, fine painterly and conceptual detail.',
+      'High-craft modern digital art illustration, cohesive rich palette, expressive lighting, fine conceptual detail.',
     '3d-render':
-      'Photorealistic 3D studio render, physically based rendering materials, realistic subsurface scattering, global illumination, crisp studio reflections.',
+      'Detailed 3D studio render, physically based rendering materials, realistic global illumination, crisp reflections.',
     architecture:
-      'Architectural photography, straight vertical perspective, natural daylight interplay on concrete, timber, glass, and stone textures, realistic ambient occlusion.',
+      'Architectural photography, straight vertical lines, natural daylight on concrete, timber, glass, and stone textures, realistic ambient occlusion.',
     illustration:
-      'Detailed artistic illustration, balanced editorial composition, refined textures, harmonious expressive lighting.',
+      'Detailed editorial illustration, balanced composition, refined textures, harmonious expressive lighting.',
     anime:
-      'High-detail cinematic anime feature frame, crisp line art, atmospheric luminous backgrounds, expressive cel-shaded lighting.',
+      'High-detail anime film frame, clean crisp line art, luminous atmospheric backgrounds, expressive cel-shaded lighting.',
   };
 
+  const cleanSubject = stripImageCommandPrefix(userPrompt);
   const styleGuide = styleInstructions[style] ?? styleInstructions.photorealistic;
   const referenceDirective = hasReferenceImage
-    ? 'Use the attached reference photograph directly as visual foundation. Transform or adapt the scene strictly according to the user request while maintaining natural proportions, realistic lighting continuity, and coherent photographic details.'
+    ? 'Reference-guided image edit: transform or adapt the provided reference image directly according to the description above while preserving coherent proportions, subject identity, and natural lighting.'
     : '';
   const variationCues = [
     '',
-    'Subtle camera angle variation while preserving the exact same subject, gender, age, clothing, colors, objects, action, and setting.',
-    'Slightly adjusted framing distance while keeping every requested subject attribute, garment, object, pose, and environment identical.',
-    'Minor compositional framing shift while strictly maintaining all specified subject details, attire, props, action, and background.',
+    'Alternative framing angle while keeping every detail, person, clothing, object, action, and setting faithful.',
+    'Slightly different camera distance while preserving all specified subjects, colors, objects, and background.',
+    'Subtle compositional variation with the same exact subject details, attire, props, and environment.',
   ];
   const variationNote =
     totalCount > 1 && variationIndex > 0
@@ -1023,13 +950,12 @@ function buildPhotorealisticImagePrompt(
       : '';
 
   return [
-    `Primary literal directive (MUST follow every single detail with strict fidelity): ${userPrompt}`,
-    'Fidelity rules: Depict exactly the requested person(s) or subject(s) including gender, age, appearance, exact clothing and colors, specific objects, pose/action, quantities, and exact setting/background. Do NOT omit, alter, substitute, or invent unrequested people, garments, objects, or scenery.',
-    promptDetails ? `Additional photographic/visual details (without changing the core subject): ${promptDetails}` : '',
-    `Visual style & rendering quality: ${styleGuide}`,
+    `${cleanSubject}.`,
+    promptDetails ? `Details: ${promptDetails}.` : '',
+    `Style: ${styleGuide}`,
     referenceDirective,
     variationNote,
-    'High resolution, sharp focus, coherent anatomy and geometry, zero watermarks, zero embedded promotional text.',
+    'High detail, coherent anatomy and geometry, no watermarks or unwanted embedded text.',
   ]
     .filter(Boolean)
     .join(' ');
@@ -1074,17 +1000,9 @@ function mapAiImageErrorMessage(
   }
 
   if (
-    lower.includes('permission_denied') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('incorrect api key') ||
-    lower.includes('invalid_api_key') ||
-    lower.includes('api key') ||
-    lower.includes('billing') ||
     lower.includes('insufficient_quota') ||
     lower.includes('no credits') ||
-    lower.includes('credits remaining') ||
-    lower.includes('free_tier') ||
-    lower.includes('paid')
+    lower.includes('credits remaining')
   ) {
     return {
       status: 402,
@@ -1096,46 +1014,23 @@ function mapAiImageErrorMessage(
     };
   }
 
-  if (isQuotaError(err) || lower.includes('rate_limit')) {
+  const classified = classifyGeminiError(err);
+  if (classified.cause === 'not_found') {
     return {
-      status: 429,
-      errorCode: 'quota',
-      retryAfterSeconds: 60,
-      message:
-        preferredLanguage === 'en'
-          ? 'Image generation quota temporarily reached. Check your API billing plan or retry shortly.'
-          : 'O limite de pedidos do modelo de geração de imagens foi temporariamente atingido. Verifica o plano da tua chave API ou tenta novamente dentro de instantes.',
-    };
-  }
-
-  if (lower.includes('timeout') || lower.includes('abort')) {
-    return {
-      status: 504,
-      errorCode: 'timeout',
-      retryAfterSeconds: 10,
-      message:
-        preferredLanguage === 'en'
-          ? 'Image generation took longer than expected. Please try generating 1 image or simplify the description.'
-          : 'A geração da imagem demorou mais do que o esperado. Tenta gerar 1 imagem ou simplificar a descrição.',
-    };
-  }
-
-  if (lower.includes('not_found') || lower.includes('model_not_found') || lower.includes('404')) {
-    return {
-      status: 503,
+      status: 404,
       errorCode: 'server',
       message:
-        'O modelo de geração de imagens selecionado não está disponível para esta chave API neste momento.',
+        preferredLanguage === 'en'
+          ? 'The selected image generation model returned HTTP 404 (not available for this key).'
+          : 'O modelo de geração de imagens selecionado devolveu HTTP 404 (indisponível para esta chave API).',
     };
   }
-
+  const formatted = formatGeminiErrorMessage(classified, preferredLanguage);
   return {
-    status: 500,
-    errorCode: 'server',
-    message:
-      preferredLanguage === 'en'
-        ? `Could not generate the image right now: ${rawMessage.slice(0, 180)}`
-        : `Não foi possível gerar a imagem neste momento: ${rawMessage.slice(0, 180)}`,
+    status: formatted.status,
+    errorCode: formatted.errorCode,
+    retryAfterSeconds: formatted.retryAfterSeconds,
+    message: formatted.message,
   };
 }
 
@@ -1145,7 +1040,8 @@ function mapAiVideoErrorMessage(
 ): {
   status: number;
   message: string;
-  errorCode: 'quota' | 'billing' | 'safety' | 'timeout' | 'auth' | 'server';
+  errorCode: 'quota' | 'billing' | 'safety' | 'timeout' | 'auth' | 'validation' | 'server';
+  retryAfterSeconds?: number;
 } {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const lower = rawMessage.toLowerCase();
@@ -1166,62 +1062,12 @@ function mapAiVideoErrorMessage(
     };
   }
 
-  if (
-    lower.includes('permission_denied') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('api key') ||
-    lower.includes('billing') ||
-    lower.includes('free_tier') ||
-    lower.includes('paid')
-  ) {
-    return {
-      status: 402,
-      errorCode: 'billing',
-      message:
-        preferredLanguage === 'en'
-          ? 'Real AI video generation requires a Gemini API key with active billing configured in Settings > Secrets.'
-          : 'A geração real de vídeos por IA requer uma chave GEMINI_API_KEY com faturação/quota ativa configurada em Settings > Secrets.',
-    };
-  }
-
-  if (isQuotaError(err)) {
-    return {
-      status: 429,
-      errorCode: 'quota',
-      message:
-        preferredLanguage === 'en'
-          ? 'Video generation quota was temporarily reached. Try again later or check your API billing plan.'
-          : 'O limite do serviço de geração de vídeos foi atingido temporariamente. Aguarda alguns instantes ou verifica o plano da tua chave API.',
-    };
-  }
-
-  if (lower.includes('timeout') || lower.includes('abort')) {
-    return {
-      status: 504,
-      errorCode: 'timeout',
-      message:
-        preferredLanguage === 'en'
-          ? 'Video generation took too long and timed out. Try a shorter duration (5s) or 360p/720p quality.'
-          : 'A geração do vídeo excedeu o tempo limite. Tenta uma duração mais curta (5s) ou resolução 360p/720p.',
-    };
-  }
-
-  if (lower.includes('not_found') || lower.includes('404')) {
-    return {
-      status: 503,
-      errorCode: 'server',
-      message:
-        'O modelo de geração de vídeos IA (gemini-omni-1.2-flash) não está disponível para esta chave API neste momento.',
-    };
-  }
-
+  const formatted = formatGeminiErrorMessage(classifyGeminiError(err), preferredLanguage);
   return {
-    status: 500,
-    errorCode: 'server',
-    message:
-      preferredLanguage === 'en'
-        ? 'Could not generate the video right now. Please try again shortly.'
-        : 'Não foi possível concluir a geração do vídeo neste momento. Verifica a ligação e tenta novamente.',
+    status: formatted.status,
+    errorCode: formatted.errorCode,
+    retryAfterSeconds: formatted.retryAfterSeconds,
+    message: formatted.message,
   };
 }
 
@@ -1311,38 +1157,112 @@ async function verifyAuthorizedUser(req: Request, res: Response): Promise<boolea
   return Boolean(await verifyAuthorizedUserWithUid(req, res));
 }
 
-function getCandidateModels(): Array<{ model: string; thinkingLevel: ThinkingLevel }> {
+async function probeGeminiModelsAvailability(
+  apiKey: string,
+  force = false
+): Promise<Record<string, ModelProbeEntry>> {
   const now = Date.now();
-  const fastAvailable = now >= fastLiteQuotaBlockedUntil;
-  const primaryAvailable = now >= primaryQuotaBlockedUntil;
-  const list: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [];
-  if (fastAvailable) {
-    list.push({ model: FALLBACK_GEMINI_MODEL, thinkingLevel: ThinkingLevel.MINIMAL });
+  if (!force && cachedModelProbe && now - cachedModelProbe.checkedAt < MODEL_PROBE_TTL_MS) {
+    return cachedModelProbe.models;
   }
-  if (primaryAvailable) {
-    list.push({ model: PRIMARY_GEMINI_MODEL, thinkingLevel: ThinkingLevel.LOW });
+  if (inFlightModelProbe) {
+    return inFlightModelProbe;
   }
-  return list.length > 0
-    ? list
-    : [{ model: FALLBACK_GEMINI_MODEL, thinkingLevel: ThinkingLevel.MINIMAL }];
+
+  const runProbe = async (): Promise<Record<string, ModelProbeEntry>> => {
+    const aiDefault = getGeminiClient(apiKey);
+    const aiBeta = getGeminiClient(apiKey, 'v1beta');
+    const results: Record<string, ModelProbeEntry> = {};
+
+    await Promise.all(
+      PROBE_MODELS_LIST.map(async (modelName) => {
+        const useBeta =
+          modelName === TTS_GEMINI_MODEL ||
+          modelName === TRANSCRIBE_GEMINI_MODEL ||
+          modelName === LIVE_GEMINI_MODEL;
+        const client = useBeta ? aiBeta : aiDefault;
+        try {
+          await client.models.get({
+            model: modelName,
+            config: { abortSignal: AbortSignal.timeout(4_500) },
+          });
+          results[modelName] = {
+            available: true,
+            status: 200,
+            checkedAt: Date.now(),
+          };
+        } catch (err) {
+          const classified = classifyGeminiError(err);
+          results[modelName] = {
+            available: false,
+            status: classified.httpStatus,
+            checkedAt: Date.now(),
+            reason: classified.cause,
+          };
+          if (
+            (modelName === FALLBACK_GEMINI_MODEL || modelName === PRIMARY_GEMINI_MODEL) &&
+            (classified.cause === 'not_found' || classified.httpStatus === 404)
+          ) {
+            geminiController.markModelFailureEvent(modelName, classified);
+          }
+        }
+      })
+    );
+
+    cachedModelProbe = {
+      checkedAt: Date.now(),
+      models: results,
+    };
+    const unavailable = Object.entries(results)
+      .filter(([, v]) => !v.available)
+      .map(([k, v]) => `${k}(HTTP ${v.status})`);
+    if (unavailable.length > 0) {
+      console.warn(`[LUC AI Model Probe] Unavailable models: ${unavailable.join(', ')}`);
+    } else {
+      console.info('[LUC AI Model Probe] All configured Gemini models verified available.');
+    }
+    return results;
+  };
+
+  inFlightModelProbe = runProbe().finally(() => {
+    inFlightModelProbe = null;
+  });
+  return inFlightModelProbe;
+}
+
+function getCandidateModels(): Array<{ model: string; thinkingLevel: ThinkingLevel }> {
+  return geminiController.selectCandidateModels([
+    { model: FALLBACK_GEMINI_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: PRIMARY_GEMINI_MODEL, thinkingLevel: ThinkingLevel.LOW },
+  ]);
 }
 
 function getChatCandidateModels(): Array<{ model: string; thinkingLevel: ThinkingLevel }> {
-  // Always start with fastest Flash Lite + MINIMAL thinking so responses begin in sub-second / ~1-2s
+  // Prefer fastest healthy Flash Lite + MINIMAL thinking so responses begin in ~1s
   return getCandidateModels();
 }
 
 function compactHistoryContent(content: string, isLastMessage: boolean): string {
   if (isLastMessage) {
-    return content.slice(0, 6000);
+    const strippedCurrent = content
+      .replace(/```luc-user-images[\s\S]*?```/gi, '')
+      .replace(/```luc-ai-image[\s\S]*?```/gi, '[Lote de imagens gerado anteriormente]')
+      .replace(/```luc-ai-video[\s\S]*?```/gi, '[Vídeo gerado anteriormente]')
+      .trim();
+    const bounded = strippedCurrent.slice(0, 6000);
+    geminiController.recordPromptOptimizationSaved(Math.max(0, content.length - bounded.length));
+    return bounded || 'Analisa a imagem enviada pelo utilizador e responde de forma clara e útil.';
   }
-  const withoutSvg = content
+  const stripped = content
+    .replace(/```luc-user-images[\s\S]*?```/gi, '[Imagem enviada pelo utilizador]')
     .replace(/```luc-image[\s\S]*?```/gi, '[Ilustração gerada]')
+    .replace(/```luc-ai-image[\s\S]*?```/gi, '[Imagem gerada]')
+    .replace(/```luc-ai-video[\s\S]*?```/gi, '[Vídeo gerado]')
+    .replace(/```luc-pdf[\s\S]*?```/gi, '[Documento PDF gerado]')
     .trim();
-  if (withoutSvg.length <= 650) {
-    return withoutSvg || '...';
-  }
-  return `${withoutSvg.slice(0, 650)}...`;
+  const compacted = stripped.length <= 550 ? stripped || '...' : `${stripped.slice(0, 550)}...`;
+  geminiController.recordPromptOptimizationSaved(Math.max(0, content.length - compacted.length));
+  return compacted;
 }
 
 function sanitizeStudyRoadmap(
@@ -1563,7 +1483,7 @@ const apiIpRateMap = new Map<string, { count: number; resetAt: number }>();
 
 function checkApiRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
-  if (apiIpRateMap.size > 2000) {
+  if (apiIpRateMap.size > 4000) {
     for (const [k, v] of apiIpRateMap.entries()) {
       if (v.resetAt <= now) apiIpRateMap.delete(k);
     }
@@ -1574,7 +1494,8 @@ function checkApiRateLimit(ip: string): { allowed: boolean; retryAfterSec: numbe
     return { allowed: true, retryAfterSec: 0 };
   }
   existing.count += 1;
-  if (existing.count > 120) {
+  // Generous per-IP safety ceiling (600/min) for shared NAT/campus networks; true fairness is enforced per uid in geminiRateController
+  if (existing.count > 600) {
     return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)) };
   }
   return { allowed: true, retryAfterSec: 0 };
@@ -1608,7 +1529,11 @@ async function startServer() {
         res.status(204).end();
         return;
       }
-      if (req.path !== '/api/health') {
+      const skipIpLimit =
+        req.path === '/api/health' ||
+        req.path.startsWith('/api/ai-images/file/') ||
+        (req.path.startsWith('/api/ai-videos/') && req.method === 'GET');
+      if (!skipIpLimit) {
         const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
         const rate = checkApiRateLimit(clientIp);
         if (!rate.allowed) {
@@ -1634,7 +1559,7 @@ async function startServer() {
     next(err);
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.get('/api/health', async (req: Request, res: Response) => {
     const apiKey = getConfiguredApiKey();
     const openAiKey = getOptionalOpenAiKey();
     const availableImageProviders = getAvailableImageProviders();
@@ -1642,8 +1567,13 @@ async function startServer() {
       apiKey,
       getGeminiClient: (k) => getGeminiClient(k),
     });
-    const activeModel =
-      Date.now() < fastLiteQuotaBlockedUntil ? PRIMARY_GEMINI_MODEL : FALLBACK_GEMINI_MODEL;
+    const activeModel = getChatCandidateModels()[0]?.model ?? FALLBACK_GEMINI_MODEL;
+    if (apiKey && req.query.probe === '1') {
+      await probeGeminiModelsAvailability(apiKey, true).catch(() => {});
+    } else if (apiKey && !cachedModelProbe) {
+      void probeGeminiModelsAvailability(apiKey, false).catch(() => {});
+    }
+    const usageSnapshot = geminiController.getUsageSnapshot();
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -1659,14 +1589,37 @@ async function startServer() {
       model: activeModel,
       liveVoiceModel: LIVE_GEMINI_MODEL,
       ttsModel: TTS_GEMINI_MODEL,
+      loadLevel: usageSnapshot.loadLevel,
+      modelCooldowns: usageSnapshot.modelCooldowns,
+      modelCompatibility: cachedModelProbe?.models ?? null,
       message: apiKey
         ? 'Ligação ao servidor e Gemini pronta.'
         : 'Chave GEMINI_API_KEY não configurada no servidor (Settings > Secrets).',
     });
   });
 
+  app.get('/api/usage/status', requireAuth, (req: AuthRequest, res: Response) => {
+    const uid = req.user?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Sessão inválida.' });
+      return;
+    }
+    const snapshot = geminiController.getUsageSnapshot();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      loadLevel: snapshot.loadLevel,
+      activeUpstreamCalls: snapshot.activeUpstreamCalls,
+      maxConcurrentCalls: snapshot.maxConcurrentCalls,
+      queuedTasks: snapshot.queuedTasks,
+      modelCooldowns: snapshot.modelCooldowns,
+      userLimits: geminiController.getUserAllowanceSnapshot(uid),
+    });
+  });
+
   app.post('/api/generate-image', async (req: Request, res: Response) => {
-    if (!(await verifyAuthorizedUser(req, res))) return;
+    const authUser = await verifyAuthorizedUserWithUid(req, res);
+    if (!authUser) return;
 
     const apiKey = getConfiguredApiKey();
     if (!apiKey) {
@@ -1721,9 +1674,35 @@ async function startServer() {
     if (!hasReferenceImage) {
       const cached = visualCache.get(cacheKey);
       if (cached) {
+        geminiController.recordCacheHit();
         res.json(cached);
         return;
       }
+      const inFlight = inFlightVisualPromises.get(cacheKey);
+      if (inFlight) {
+        try {
+          geminiController.recordCoalescedHit();
+          res.json(await inFlight);
+          return;
+        } catch {
+          // Fall through to normal execution if coalesced flight failed
+        }
+      }
+    }
+
+    const fairLimit = geminiController.checkAndConsumeUserRateLimit(authUser.uid, 'media_light');
+    if (!fairLimit.allowed) {
+      res.setHeader('Retry-After', String(fairLimit.retryAfterSeconds));
+      res.status(429).json({
+        errorCode: 'quota',
+        quotaCause: 'user_limit',
+        retryAfterSeconds: fairLimit.retryAfterSeconds,
+        error:
+          preferredLanguage.startsWith('en')
+            ? `You've generated many visuals in a row. Please wait ~${fairLimit.retryAfterSeconds}s.`
+            : `Enviaste vários pedidos de geração visual seguidos. Aguarda ~${fairLimit.retryAfterSeconds}s antes de tentar novamente.`,
+      });
+      return;
     }
 
     const disciplineLabel = CATEGORY_TITLES[categoryId] ?? 'Geral';
@@ -1759,12 +1738,9 @@ async function startServer() {
       .join('\n');
 
     const ai = getGeminiClient(apiKey, hasReferenceImage ? 'v1beta' : undefined);
-    const modelsToTry = [
-      { model: FALLBACK_GEMINI_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
-      { model: PRIMARY_GEMINI_MODEL, thinkingLevel: ThinkingLevel.LOW },
-    ];
+    const modelsToTry = getCandidateModels();
 
-    try {
+    const executeVisualGeneration = async (): Promise<Record<string, unknown>> => {
       let parsed: Record<string, unknown> | null = null;
       let cleanSvg = '';
       let lastErr: unknown = null;
@@ -1785,62 +1761,71 @@ async function startServer() {
               }
             : generationPrompt;
 
-          const response = await ai.models.generateContent({
+          const { value } = await geminiController.runWithQueueAndBackoff({
+            uid: authUser.uid,
+            endpoint: '/api/generate-image',
             model: candidate.model,
-            contents,
-            config: {
-              thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
-              responseMimeType: 'application/json',
-              abortSignal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  caption: { type: Type.STRING },
-                  svg: { type: Type.STRING },
-                  summaryText: { type: Type.STRING },
-                  parts: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        label: { type: Type.STRING },
-                        detail: { type: Type.STRING },
+            priority: 1,
+            maxRetries: 2,
+            deadlineAtMs: Date.now() + 40_000,
+            operation: async () => {
+              const response = await ai.models.generateContent({
+                model: candidate.model,
+                contents,
+                config: {
+                  thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                  responseMimeType: 'application/json',
+                  abortSignal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      caption: { type: Type.STRING },
+                      svg: { type: Type.STRING },
+                      summaryText: { type: Type.STRING },
+                      parts: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            label: { type: Type.STRING },
+                            detail: { type: Type.STRING },
+                          },
+                          required: ['label', 'detail'],
+                        },
                       },
-                      required: ['label', 'detail'],
                     },
+                    required: ['title', 'caption', 'svg', 'summaryText', 'parts'],
                   },
                 },
-                required: ['title', 'caption', 'svg', 'summaryText', 'parts'],
-              },
+              });
+
+              const rawText = (response.text ?? '')
+                .trim()
+                .replace(/^```json\s*/i, '')
+                .replace(/```$/i, '')
+                .trim();
+              if (!rawText) throw new Error('Resposta visual vazia do Gemini.');
+              const candidateParsed = JSON.parse(rawText) as Record<string, unknown>;
+              const candidateSvg = sanitizeGeneratedSvg(
+                typeof candidateParsed.svg === 'string' ? candidateParsed.svg : ''
+              );
+              if (!candidateSvg) {
+                throw new Error('SVG inválido devolvido pelo modelo.');
+              }
+              return { candidateParsed, candidateSvg };
             },
           });
 
-          const rawText = (response.text ?? '')
-            .trim()
-            .replace(/^```json\s*/i, '')
-            .replace(/```$/i, '')
-            .trim();
-          if (!rawText) throw new Error('Resposta visual vazia do Gemini.');
-          const candidateParsed = JSON.parse(rawText) as Record<string, unknown>;
-          const candidateSvg = sanitizeGeneratedSvg(
-            typeof candidateParsed.svg === 'string' ? candidateParsed.svg : ''
-          );
-          if (!candidateSvg) {
-            throw new Error('SVG inválido devolvido pelo modelo.');
-          }
-          parsed = candidateParsed;
-          cleanSvg = candidateSvg;
+          parsed = value.candidateParsed;
+          cleanSvg = value.candidateSvg;
           lastErr = null;
           break;
         } catch (err) {
           lastErr = err;
-          if (isQuotaError(err)) {
-            if (candidate.model === PRIMARY_GEMINI_MODEL) {
-              primaryQuotaBlockedUntil = Date.now() + 15 * 60 * 1000;
-            } else if (candidate.model === FALLBACK_GEMINI_MODEL) {
-              fastLiteQuotaBlockedUntil = Date.now() + 15 * 60 * 1000;
-            }
+          const classified = classifyGeminiError(err);
+          if (classified.errorCode === 'validation' || classified.errorCode === 'auth') {
+            throw err;
           }
           continue;
         }
@@ -1887,19 +1872,36 @@ async function startServer() {
         visualCache.set(cacheKey, visualResult);
       }
 
+      return visualResult;
+    };
+
+    try {
+      const promise = executeVisualGeneration();
+      if (!hasReferenceImage) {
+        inFlightVisualPromises.set(cacheKey, promise);
+      }
+      const visualResult = await promise;
       res.json(visualResult);
     } catch (err) {
       const mapped = mapGeminiErrorMessage(err, preferredLanguage);
+      if (mapped.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+      }
       if (mapped.errorCode === 'timeout' || mapped.errorCode === 'quota') {
-        console.warn('[LUC AI Generate Image Notice]', mapped.errorCode, err instanceof Error ? err.message : err);
+        console.warn('[LUC AI Generate Image Notice]', mapped.errorCode, mapped.status);
       } else {
         console.error('[LUC AI Generate Image Error]', err);
       }
       res.status(mapped.status).json({
         error: mapped.message,
         errorCode: mapped.errorCode,
+        quotaCause: mapped.quotaCause,
         retryAfterSeconds: mapped.retryAfterSeconds,
       });
+    } finally {
+      if (!hasReferenceImage) {
+        inFlightVisualPromises.delete(cacheKey);
+      }
     }
   });
 
@@ -2256,6 +2258,179 @@ async function startServer() {
     }
   });
 
+  async function loadUserChatImageBytes(
+    imageId: string,
+    uid: string
+  ): Promise<{ mimeType: string; base64Data: string } | null> {
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(imageId)) return null;
+    let meta = loadStoredImageMeta(imageId);
+    if (!meta) {
+      try {
+        const dbMatch = await findImageJobStorageByImageId(imageId, uid);
+        if (dbMatch) {
+          const sp = dbMatch.item.storagePath || `${imageId}.png`;
+          meta = {
+            id: imageId,
+            batchId: dbMatch.row.batchId,
+            uid: dbMatch.row.userId,
+            mimeType: dbMatch.item.mimeType || 'image/png',
+            fileName: path.basename(sp),
+            storageProvider:
+              dbMatch.item.storageProvider === 'firebase-storage'
+                ? 'firebase-storage'
+                : 'server-disk',
+            storageBucket: dbMatch.item.storageBucket ?? dbMatch.row.storageBucket ?? null,
+            storagePath: sp,
+            createdAt: dbMatch.row.createdAt.getTime(),
+          };
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (!meta || meta.uid !== uid) return null;
+
+    const filePath = resolveConfinedImagePath(meta.fileName);
+    if (fs.existsSync(filePath)) {
+      return {
+        mimeType: meta.mimeType || 'image/png',
+        base64Data: fs.readFileSync(filePath).toString('base64'),
+      };
+    }
+
+    if (meta.storageBucket || configuredStorageBucket) {
+      const bucketName = meta.storageBucket || configuredStorageBucket;
+      const candidatePaths = Array.from(
+        new Set(
+          [
+            meta.storagePath && meta.storagePath.includes('/') ? meta.storagePath : null,
+            meta.batchId ? `images/${meta.uid}/${meta.batchId}/${meta.fileName}` : null,
+          ].filter((p): p is string => Boolean(p))
+        )
+      );
+      for (const candidatePath of candidatePaths) {
+        try {
+          const file = adminStorage.bucket(bucketName).file(candidatePath);
+          const [exists] = await file.exists();
+          if (exists) {
+            const [downloaded] = await file.download();
+            return {
+              mimeType: meta.mimeType || 'image/png',
+              base64Data: downloaded.toString('base64'),
+            };
+          }
+        } catch {
+          // Try next candidate
+        }
+      }
+    }
+    return null;
+  }
+
+  app.post('/api/chat/upload-image', async (req: Request, res: Response) => {
+    const authUser = await verifyAuthorizedUserWithUid(req, res);
+    if (!authUser) return;
+
+    const body = req.body as {
+      mimeType?: unknown;
+      base64Data?: unknown;
+      name?: unknown;
+      conversationId?: unknown;
+    };
+
+    const rawMime = typeof body?.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+    const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    const allowedChatImageMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+    if (!allowedChatImageMimes.has(normalizedMime)) {
+      res.status(400).json({
+        error: 'Formato de imagem não suportado. Usa JPG, JPEG, PNG ou WEBP.',
+      });
+      return;
+    }
+
+    const base64Data =
+      typeof body?.base64Data === 'string' ? body.base64Data.trim() : '';
+    if (!base64Data || base64Data.length > 6_000_000) {
+      res.status(400).json({
+        error: 'A imagem enviada é inválida ou excede o limite de tamanho permitido.',
+      });
+      return;
+    }
+
+    const cleanName =
+      typeof body?.name === 'string' && body.name.trim()
+        ? body.name.trim().slice(0, 120)
+        : 'imagem.png';
+    const conversationId =
+      typeof body?.conversationId === 'string' && body.conversationId.trim()
+        ? body.conversationId.trim().slice(0, 128)
+        : null;
+
+    const imageId = `uimg_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const batchId = `chat_${imageId}`;
+
+    try {
+      const persisted = await persistGeneratedImageFile(
+        imageId,
+        batchId,
+        authUser.uid,
+        normalizedMime,
+        base64Data
+      );
+      const url = buildSignedImageUrl(imageId, authUser.uid);
+
+      await createImageJobRecord({
+        batchId,
+        userId: authUser.uid,
+        userEmail: authUser.email || `${authUser.uid}@users.luc.local`,
+        conversationId,
+        prompt: cleanName,
+        style: 'chat-attachment',
+        aspectRatio: 'auto',
+        resolution: 'original',
+        requestedCount: 1,
+        provider: 'chat-upload',
+        modelUsed: 'user-upload',
+        hasReferenceImage: false,
+        moderationPassed: true,
+        estimatedCostUnits: 0,
+        status: 'completed',
+      }).catch(() => null);
+
+      await updateImageJobRecord(batchId, authUser.uid, {
+        status: 'completed',
+        provider: 'chat-upload',
+        generatedCount: 1,
+        estimatedCostUnits: 0,
+        storageProvider: persisted.storageProvider,
+        storageBucket: persisted.storageBucket,
+        storagePathsJson: JSON.stringify([persisted.storagePath]),
+        imageUrlsJson: JSON.stringify([url]),
+        imagesMetaJson: JSON.stringify([
+          {
+            id: imageId,
+            mimeType: normalizedMime,
+            storageProvider: persisted.storageProvider,
+            storageBucket: persisted.storageBucket,
+            storagePath: persisted.storagePath,
+          },
+        ]),
+        completedAt: new Date(),
+      }).catch(() => {});
+
+      res.json({
+        ok: true,
+        id: imageId,
+        url,
+        mimeType: normalizedMime,
+        storageProvider: persisted.storageProvider,
+      });
+    } catch (err) {
+      console.error('[LUC AI Chat Image Upload Error]', err);
+      res.status(500).json({ error: 'Não foi possível guardar a imagem enviada.' });
+    }
+  });
+
   app.post('/api/ai-images/enhance-prompt', async (req: Request, res: Response) => {
     const authUser = await verifyAuthorizedUserWithUid(req, res);
     if (!authUser) return;
@@ -2295,31 +2470,79 @@ async function startServer() {
       ? LANGUAGE_NAMES[preferredLanguage]
       : 'Português';
 
+    const enhanceCacheKey = `${style}::${aspectRatio}::${langName}::${prompt.toLowerCase()}`;
+    const cachedEnhanced = enhancePromptCache.get(enhanceCacheKey);
+    if (cachedEnhanced) {
+      geminiController.recordCacheHit();
+      res.json({ enhancedDetails: cachedEnhanced });
+      return;
+    }
+
+    const fairLimit = geminiController.checkAndConsumeUserRateLimit(authUser.uid, 'enhance');
+    if (!fairLimit.allowed) {
+      res.setHeader('Retry-After', String(fairLimit.retryAfterSeconds));
+      res.status(429).json({
+        errorCode: 'quota',
+        quotaCause: 'user_limit',
+        retryAfterSeconds: fairLimit.retryAfterSeconds,
+        error:
+          preferredLanguage.startsWith('en')
+            ? `Too many prompt enhancement requests in a row. Please wait ~${fairLimit.retryAfterSeconds}s.`
+            : `Demasiados pedidos seguidos para melhorar detalhes. Aguarda ~${fairLimit.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
     try {
       const ai = getGeminiClient(apiKey);
-      const response = await ai.models.generateContent({
+      const { value: enhancedDetails } = await geminiController.runWithQueueAndBackoff({
+        uid: authUser.uid,
+        endpoint: '/api/ai-images/enhance-prompt',
         model: FALLBACK_GEMINI_MODEL,
-        contents: [
-          `Atua como diretor de fotografia e artista visual do LUC AI.`,
-          `A partir do pedido base: "${prompt}"`,
-          `Estilo escolhido: ${style} | Formato: ${aspectRatio}`,
-          `Escreve em ${langName} uma linha curta e fiel de detalhes visuais complementares (iluminação, câmara/lente, texturas materiais, nitidez e profundidade), entre 15 e 35 palavras.`,
-          `REGRA OBRIGATÓRIA: NÃO alteres nem inventes pessoas, género, idade, roupa, cores, objetos, ações ou local do pedido original. Apenas enriquece a qualidade visual sem aspas nem markdown.`,
-        ].join('\n'),
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          abortSignal: AbortSignal.timeout(9_000),
+        priority: 1,
+        maxRetries: 2,
+        deadlineAtMs: Date.now() + 20_000,
+        operation: async () => {
+          const response = await ai.models.generateContent({
+            model: FALLBACK_GEMINI_MODEL,
+            contents: [
+              `Atua como diretor de fotografia e artista visual do LUC AI.`,
+              `A partir do pedido base: "${prompt}"`,
+              `Estilo escolhido: ${style} | Formato: ${aspectRatio}`,
+              `Escreve em ${langName} uma linha curta e fiel de detalhes visuais complementares (iluminação, câmara/lente, texturas materiais, nitidez e profundidade), entre 15 e 35 palavras.`,
+              `REGRA OBRIGATÓRIA: NÃO alteres nem inventes pessoas, género, idade, roupa, cores, objetos, ações ou local do pedido original. Apenas enriquece a qualidade visual sem aspas nem markdown.`,
+            ].join('\n'),
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+              abortSignal: AbortSignal.timeout(9_000),
+            },
+          });
+
+          const textOut = (response.text ?? '').trim().replace(/^["']|["']$/g, '').slice(0, 400);
+          if (!textOut) {
+            throw new Error('Resposta vazia ao enriquecer detalhes.');
+          }
+          return textOut;
         },
       });
 
-      const enhancedDetails = (response.text ?? '').trim().replace(/^["']|["']$/g, '').slice(0, 400);
-      if (!enhancedDetails) {
-        throw new Error('Resposta vazia ao enriquecer detalhes.');
+      if (enhancePromptCache.size >= MAX_ENHANCE_CACHE_SIZE) {
+        const oldest = enhancePromptCache.keys().next().value;
+        if (oldest !== undefined) enhancePromptCache.delete(oldest);
       }
+      enhancePromptCache.set(enhanceCacheKey, enhancedDetails);
       res.json({ enhancedDetails });
     } catch (err) {
       const mapped = mapGeminiErrorMessage(err, preferredLanguage);
-      res.status(mapped.status).json({ error: mapped.message });
+      if (mapped.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+      }
+      res.status(mapped.status).json({
+        error: mapped.message,
+        errorCode: mapped.errorCode,
+        quotaCause: mapped.quotaCause,
+        retryAfterSeconds: mapped.retryAfterSeconds,
+      });
     }
   });
 
@@ -2703,7 +2926,7 @@ async function startServer() {
       };
 
       const generateWithGemini = async (index: number) => {
-        const ai = getGeminiClient(geminiKey!, 'v1beta');
+        const ai = getGeminiClient(geminiKey!);
         const enhancedPrompt = buildPhotorealisticImagePrompt(
           prompt,
           style,
@@ -2728,14 +2951,15 @@ async function startServer() {
         const callModel = async (modelName: string) => {
           const hqSize =
             resolution === '4K' ? '4K' : resolution === '2K' ? '2K' : '1K';
+          const supportsCustomSize =
+            modelName === AI_IMAGE_HQ_MODEL || modelName === AI_IMAGE_PRO_FALLBACK_MODEL;
           const response = await ai.models.generateContent({
             model: modelName,
             contents: { parts },
             config: {
-              responseModalities: [Modality.IMAGE],
               imageConfig: {
                 aspectRatio,
-                ...(modelName === AI_IMAGE_HQ_MODEL ? { imageSize: hqSize } : {}),
+                ...(supportsCustomSize ? { imageSize: hqSize } : {}),
               },
               abortSignal: AbortSignal.timeout(AI_IMAGE_TIMEOUT_MS),
             },
@@ -2743,7 +2967,10 @@ async function startServer() {
 
           const candidate = response.candidates?.[0];
           const finishReason = String(candidate?.finishReason ?? '');
-          if (finishReason.toUpperCase().includes('SAFETY')) {
+          if (
+            finishReason.toUpperCase().includes('SAFETY') ||
+            finishReason.toUpperCase().includes('PROHIBITED')
+          ) {
             throw new Error('IMAGE_SAFETY_BLOCKED');
           }
 
@@ -2771,34 +2998,52 @@ async function startServer() {
           );
         };
 
-        const chosenGeminiModel = highQuality ? AI_IMAGE_HQ_MODEL : AI_IMAGE_PRIMARY_MODEL;
-        const callWithTransientRetry = async (modelName: string) => {
-          for (let attempt = 0; attempt <= 1; attempt += 1) {
-            try {
-              return await callModel(modelName);
-            } catch (err) {
-              if (attempt === 0 && isTransientUpstreamError(err)) {
-                const waitMs = Math.min(2500, (extractRetryAfterSec(err) ?? 1) * 1000);
-                await sleepAbortable(waitMs);
-                continue;
-              }
+        const rawOrderedCandidates = highQuality
+          ? [AI_IMAGE_HQ_MODEL, AI_IMAGE_PRO_FALLBACK_MODEL, AI_IMAGE_PRIMARY_MODEL]
+          : [AI_IMAGE_PRIMARY_MODEL, AI_IMAGE_HQ_MODEL, AI_IMAGE_PRO_FALLBACK_MODEL];
+        const candidateModels = geminiController
+          .selectCandidateModels(
+            rawOrderedCandidates.map((model) => ({
+              model,
+              thinkingLevel: ThinkingLevel.MINIMAL,
+            }))
+          )
+          .map((c) => c.model);
+
+        let lastGeminiErr: unknown = null;
+        for (let ci = 0; ci < candidateModels.length; ci += 1) {
+          const candidateModel = candidateModels[ci];
+          const hasFallback = ci + 1 < candidateModels.length;
+          try {
+            const { value } = await geminiController.runWithQueueAndBackoff({
+              uid: authUser.uid,
+              endpoint: '/api/ai-images',
+              model: candidateModel,
+              priority: 1,
+              maxRetries: hasFallback ? 1 : 2,
+              baseDelayMs: 500,
+              maxRetryWaitMs: hasFallback ? 1800 : 5000,
+              skipRetryWaitOverMs: hasFallback ? 2000 : undefined,
+              deadlineAtMs: Date.now() + AI_IMAGE_TIMEOUT_MS,
+              operation: () => callModel(candidateModel),
+            });
+            return value;
+          } catch (err) {
+            lastGeminiErr = err;
+            const errMsg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+            if (errMsg.includes('image_safety_blocked')) {
               throw err;
             }
+            const classified = classifyGeminiError(err);
+            if (classified.errorCode === 'auth' || !hasFallback) {
+              throw err;
+            }
+            console.info(
+              `[LUC AI Image] Switching from ${candidateModel} (${classified.httpStatus}/${classified.cause}) to ${candidateModels[ci + 1]}`
+            );
           }
-          throw new Error('IMAGE_GEMINI_RETRY_EXHAUSTED');
-        };
-        try {
-          return await callWithTransientRetry(chosenGeminiModel);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (
-            (msg.includes('404') || msg.includes('NOT_FOUND')) &&
-            chosenGeminiModel !== AI_IMAGE_PRIMARY_MODEL
-          ) {
-            return await callWithTransientRetry(AI_IMAGE_PRIMARY_MODEL);
-          }
-          throw err;
         }
+        throw lastGeminiErr ?? new Error('MODEL_EMPTY_IMAGE_RESPONSE');
       };
 
       let rawImages: Array<{
@@ -2838,13 +3083,7 @@ async function startServer() {
           openAiAccountUsed = oaResult.accountStatus;
         } catch (openAiErr) {
           const mappedErr = mapAiImageErrorMessage(openAiErr, preferredLanguage);
-          if (
-            requestedProvider === 'auto' &&
-            (mappedErr.errorCode === 'billing' ||
-              mappedErr.errorCode === 'quota' ||
-              mappedErr.errorCode === 'validation' ||
-              mappedErr.errorCode === 'server')
-          ) {
+          if (requestedProvider === 'auto' && mappedErr.errorCode !== 'safety') {
             if (geminiKey) {
               actualProviderUsed = 'gemini';
             } else if (stabilityKey) {
@@ -3012,6 +3251,9 @@ async function startServer() {
         console.error('[LUC AI Real Image Generation Error]', err);
       }
       const usage = await getEffectiveImageQuotaStatus(authUser.uid);
+      if (mapped.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+      }
       res.status(mapped.status).json({
         error: mapped.message,
         errorCode: mapped.errorCode,
@@ -3594,7 +3836,8 @@ async function startServer() {
   });
 
   app.post('/api/tts', async (req: Request, res: Response) => {
-    if (!(await verifyAuthorizedUser(req, res))) return;
+    const authUser = await verifyAuthorizedUserWithUid(req, res);
+    if (!authUser) return;
 
     const apiKey = getConfiguredApiKey();
     if (!apiKey) {
@@ -3623,6 +3866,32 @@ async function startServer() {
       typeof body?.voiceName === 'string' && ALLOWED_VOICES.has(body.voiceName)
         ? body.voiceName
         : 'Kore';
+
+    const ttsCacheKey = crypto
+      .createHash('sha256')
+      .update(`${voiceName}::${preferredLanguage}::${spokenText}`)
+      .digest('hex')
+      .slice(0, 24);
+    const cachedTts = ttsAudioCache.get(ttsCacheKey);
+    if (cachedTts) {
+      geminiController.recordCacheHit();
+      res.json({
+        audioBase64: cachedTts.audioBase64,
+        mimeType: cachedTts.mimeType,
+        fallbackToBrowserTts: false,
+      });
+      return;
+    }
+
+    const fairLimit = geminiController.checkAndConsumeUserRateLimit(authUser.uid, 'audio');
+    if (!fairLimit.allowed) {
+      res.json({
+        fallbackToBrowserTts: true,
+        message: `Limite temporário de voz Gemini atingido (~${fairLimit.retryAfterSeconds}s); a usar síntese do dispositivo.`,
+      });
+      return;
+    }
+
     const TTS_STYLE_MAP: Record<SupportedLanguage, string> = {
       pt: 'Voz educativa clara, acolhedora e natural em Português',
       en: 'Clear, warm, natural educational tutor voice in English',
@@ -3639,35 +3908,53 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient(apiKey, 'v1beta');
-      const response = await ai.models.generateContent({
+      const { value: audioOut } = await geminiController.runWithQueueAndBackoff({
+        uid: authUser.uid,
+        endpoint: '/api/tts',
         model: TTS_GEMINI_MODEL,
-        contents: [
-          {
-            role: 'user',
-            parts: [
+        priority: 1,
+        maxRetries: 1,
+        deadlineAtMs: Date.now() + 20_000,
+        operation: async () => {
+          const response = await ai.models.generateContent({
+            model: TTS_GEMINI_MODEL,
+            contents: [
               {
-                text: spokenText,
-                speechMetadata: { style: styleHint },
+                role: 'user',
+                parts: [
+                  {
+                    text: spokenText,
+                    speechMetadata: { style: styleHint },
+                  },
+                ],
               },
             ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          abortSignal: AbortSignal.timeout(15_000),
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+            config: {
+              responseModalities: ['AUDIO'],
+              abortSignal: AbortSignal.timeout(15_000),
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
             },
-          },
+          });
+
+          const audioPart = response.candidates?.[0]?.content?.parts?.find(
+            (part) => part.inlineData?.data
+          );
+          const base64Audio = audioPart?.inlineData?.data;
+          if (!base64Audio) {
+            return null;
+          }
+          return {
+            audioBase64: base64Audio,
+            mimeType: audioPart?.inlineData?.mimeType || 'audio/wav',
+          };
         },
       });
 
-      const audioPart = response.candidates?.[0]?.content?.parts?.find(
-        (part) => part.inlineData?.data
-      );
-      const base64Audio = audioPart?.inlineData?.data;
-      if (!base64Audio) {
+      if (!audioOut) {
         res.json({
           fallbackToBrowserTts: true,
           message: 'Áudio Gemini indisponível; a usar síntese de voz do navegador.',
@@ -3675,9 +3962,15 @@ async function startServer() {
         return;
       }
 
+      if (ttsAudioCache.size >= MAX_TTS_CACHE_SIZE) {
+        const oldest = ttsAudioCache.keys().next().value;
+        if (oldest !== undefined) ttsAudioCache.delete(oldest);
+      }
+      ttsAudioCache.set(ttsCacheKey, audioOut);
+
       res.json({
-        audioBase64: base64Audio,
-        mimeType: audioPart?.inlineData?.mimeType || 'audio/wav',
+        audioBase64: audioOut.audioBase64,
+        mimeType: audioOut.mimeType,
         fallbackToBrowserTts: false,
       });
     } catch (err) {
@@ -3690,7 +3983,8 @@ async function startServer() {
   });
 
   app.post('/api/transcribe', async (req: Request, res: Response) => {
-    if (!(await verifyAuthorizedUser(req, res))) return;
+    const authUser = await verifyAuthorizedUserWithUid(req, res);
+    if (!authUser) return;
 
     const apiKey = getConfiguredApiKey();
     if (!apiKey) {
@@ -3711,48 +4005,80 @@ async function startServer() {
       typeof body?.mimeType === 'string' && body.mimeType.startsWith('audio/')
         ? body.mimeType
         : 'audio/webm';
+    const preferredLanguage =
+      typeof body?.preferredLanguage === 'string' ? body.preferredLanguage : 'pt';
 
     if (!audioBase64) {
       res.status(400).json({ error: 'Áudio vazio.' });
       return;
     }
 
+    const fairLimit = geminiController.checkAndConsumeUserRateLimit(authUser.uid, 'audio');
+    if (!fairLimit.allowed) {
+      res.setHeader('Retry-After', String(fairLimit.retryAfterSeconds));
+      res.status(429).json({
+        errorCode: 'quota',
+        quotaCause: 'user_limit',
+        retryAfterSeconds: fairLimit.retryAfterSeconds,
+        error: `Muitas transcrições seguidas. Aguarda ~${fairLimit.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
     try {
       const ai = getGeminiClient(apiKey, 'v1beta');
-      const transcribeModels = [TRANSCRIBE_GEMINI_MODEL, PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL];
+      const transcribeModels = geminiController
+        .selectCandidateModels([
+          { model: TRANSCRIBE_GEMINI_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+          { model: FALLBACK_GEMINI_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+          { model: PRIMARY_GEMINI_MODEL, thinkingLevel: ThinkingLevel.LOW },
+        ])
+        .map((c) => c.model);
       let transcribedText = '';
       let lastErr: unknown = null;
 
       for (const modelName of transcribeModels) {
         try {
-          const response = await ai.models.generateContent({
+          const { value } = await geminiController.runWithQueueAndBackoff({
+            uid: authUser.uid,
+            endpoint: '/api/transcribe',
             model: modelName,
-            config: {
-              abortSignal: AbortSignal.timeout(12_000),
-            },
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType,
-                    data: audioBase64,
-                  },
+            priority: 1,
+            maxRetries: 1,
+            deadlineAtMs: Date.now() + 22_000,
+            operation: async () => {
+              const response = await ai.models.generateContent({
+                model: modelName,
+                config: {
+                  abortSignal: AbortSignal.timeout(12_000),
                 },
-                {
-                  text: 'Transcreve exatamente o que foi dito neste áudio no idioma falado, sem comentários adicionais.',
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType,
+                        data: audioBase64,
+                      },
+                    },
+                    {
+                      text: 'Transcreve exatamente o que foi dito neste áudio no idioma falado, sem comentários adicionais.',
+                    },
+                  ],
                 },
-              ],
+              });
+              return (response.text ?? '').trim();
             },
           });
-          transcribedText = (response.text ?? '').trim();
+          transcribedText = value;
           lastErr = null;
           break;
         } catch (err) {
           lastErr = err;
-          if (isQuotaError(err) || String(err).includes('404') || String(err).includes('NOT_FOUND')) {
-            continue;
+          const classified = classifyGeminiError(err);
+          if (classified.errorCode === 'validation' || classified.errorCode === 'auth') {
+            throw err;
           }
-          throw err;
+          continue;
         }
       }
 
@@ -3762,18 +4088,28 @@ async function startServer() {
 
       res.json({ text: transcribedText });
     } catch (err) {
-      const mapped = mapGeminiErrorMessage(err);
+      const mapped = mapGeminiErrorMessage(err, preferredLanguage);
+      if (mapped.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+      }
       console.error('[LUC AI Transcribe Error]', err);
-      res.status(mapped.status).json({ error: mapped.message });
+      res.status(mapped.status).json({
+        error: mapped.message,
+        errorCode: mapped.errorCode,
+        quotaCause: mapped.quotaCause,
+        retryAfterSeconds: mapped.retryAfterSeconds,
+      });
     }
   });
 
   app.post('/api/study-roadmap', async (req: Request, res: Response) => {
-    if (!(await verifyAuthorizedUser(req, res))) return;
+    const authUser = await verifyAuthorizedUserWithUid(req, res);
+    if (!authUser) return;
 
     const apiKey = getConfiguredApiKey();
     if (!apiKey) {
       res.status(503).json({
+        errorCode: 'auth',
         error:
           'O assistente ainda não está configurado: define a variável GEMINI_API_KEY nas definições (Settings > Secrets) do Google AI Studio.',
       });
@@ -3803,7 +4139,34 @@ async function startServer() {
     const cacheKey = `${categoryId}::${level}::${customFocus.toLowerCase()}::${preferredLanguage}`;
     const cached = roadmapCache.get(cacheKey);
     if (cached) {
+      geminiController.recordCacheHit();
       res.json(cached);
+      return;
+    }
+
+    const existingFlight = inFlightRoadmapPromises.get(cacheKey);
+    if (existingFlight) {
+      try {
+        geminiController.recordCoalescedHit();
+        res.json(await existingFlight);
+        return;
+      } catch {
+        // Fall through to execute normally
+      }
+    }
+
+    const fairLimit = geminiController.checkAndConsumeUserRateLimit(authUser.uid, 'media_light');
+    if (!fairLimit.allowed) {
+      res.setHeader('Retry-After', String(fairLimit.retryAfterSeconds));
+      res.status(429).json({
+        errorCode: 'quota',
+        quotaCause: 'user_limit',
+        retryAfterSeconds: fairLimit.retryAfterSeconds,
+        error:
+          preferredLanguage.startsWith('en')
+            ? `Many roadmap requests in a row. Please wait ~${fairLimit.retryAfterSeconds}s.`
+            : `Demasiados pedidos de roteiro seguidos. Aguarda ~${fairLimit.retryAfterSeconds}s.`,
+      });
       return;
     }
 
@@ -3839,87 +4202,96 @@ async function startServer() {
     const ai = getGeminiClient(apiKey);
     const modelsToTry = getCandidateModels();
 
-    try {
+    const executeRoadmap = async (): Promise<Record<string, unknown>> => {
       let parsedJson: Record<string, unknown> | null = null;
       let lastErr: unknown = null;
 
       for (const candidate of modelsToTry) {
         try {
-          const response = await ai.models.generateContent({
+          const { value } = await geminiController.runWithQueueAndBackoff({
+            uid: authUser.uid,
+            endpoint: '/api/study-roadmap',
             model: candidate.model,
-            contents: prompt,
-            config: {
-              thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
-              responseMimeType: 'application/json',
-              abortSignal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  disciplineTitle: { type: Type.STRING },
-                  mentorSummary: { type: Type.STRING },
-                  recommendedStart: {
+            priority: 1,
+            maxRetries: 2,
+            deadlineAtMs: Date.now() + 38_000,
+            operation: async () => {
+              const response = await ai.models.generateContent({
+                model: candidate.model,
+                contents: prompt,
+                config: {
+                  thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                  responseMimeType: 'application/json',
+                  abortSignal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
+                  responseSchema: {
                     type: Type.OBJECT,
                     properties: {
-                      subtopicId: { type: Type.STRING },
-                      title: { type: Type.STRING },
-                      reason: { type: Type.STRING },
-                    },
-                    required: ['subtopicId', 'title', 'reason'],
-                  },
-                  modules: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: { type: Type.STRING },
-                        order: { type: Type.INTEGER },
-                        stage: { type: Type.STRING },
-                        title: { type: Type.STRING },
-                        description: { type: Type.STRING },
-                        subtopics: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              id: { type: Type.STRING },
-                              title: { type: Type.STRING },
-                              description: { type: Type.STRING },
-                              estimatedMinutes: { type: Type.INTEGER },
+                      disciplineTitle: { type: Type.STRING },
+                      mentorSummary: { type: Type.STRING },
+                      recommendedStart: {
+                        type: Type.OBJECT,
+                        properties: {
+                          subtopicId: { type: Type.STRING },
+                          title: { type: Type.STRING },
+                          reason: { type: Type.STRING },
+                        },
+                        required: ['subtopicId', 'title', 'reason'],
+                      },
+                      modules: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            id: { type: Type.STRING },
+                            order: { type: Type.INTEGER },
+                            stage: { type: Type.STRING },
+                            title: { type: Type.STRING },
+                            description: { type: Type.STRING },
+                            subtopics: {
+                              type: Type.ARRAY,
+                              items: {
+                                type: Type.OBJECT,
+                                properties: {
+                                  id: { type: Type.STRING },
+                                  title: { type: Type.STRING },
+                                  description: { type: Type.STRING },
+                                  estimatedMinutes: { type: Type.INTEGER },
+                                },
+                                required: ['id', 'title', 'description', 'estimatedMinutes'],
+                              },
                             },
-                            required: ['id', 'title', 'description', 'estimatedMinutes'],
                           },
+                          required: ['id', 'order', 'stage', 'title', 'description', 'subtopics'],
                         },
                       },
-                      required: ['id', 'order', 'stage', 'title', 'description', 'subtopics'],
                     },
+                    required: ['disciplineTitle', 'mentorSummary', 'recommendedStart', 'modules'],
                   },
                 },
-                required: ['disciplineTitle', 'mentorSummary', 'recommendedStart', 'modules'],
-              },
+              });
+
+              const rawText = (response.text ?? '')
+                .trim()
+                .replace(/^```json\s*/i, '')
+                .replace(/```$/i, '')
+                .trim();
+              if (!rawText) {
+                throw new Error('O Gemini devolveu um roteiro vazio.');
+              }
+              return JSON.parse(rawText) as Record<string, unknown>;
             },
           });
 
-          const rawText = (response.text ?? '')
-            .trim()
-            .replace(/^```json\s*/i, '')
-            .replace(/```$/i, '')
-            .trim();
-          if (!rawText) {
-            throw new Error('O Gemini devolveu um roteiro vazio.');
-          }
-          parsedJson = JSON.parse(rawText) as Record<string, unknown>;
+          parsedJson = value;
           lastErr = null;
           break;
         } catch (err) {
           lastErr = err;
-          if (candidate.model === PRIMARY_GEMINI_MODEL && isQuotaError(err)) {
-            primaryQuotaBlockedUntil = Date.now() + 15 * 60 * 1000;
-            console.warn(
-              `[LUC AI] Quota reached on ${PRIMARY_GEMINI_MODEL} for roadmap; switching to ${FALLBACK_GEMINI_MODEL}.`
-            );
-            continue;
+          const classified = classifyGeminiError(err);
+          if (classified.errorCode === 'validation' || classified.errorCode === 'auth') {
+            throw err;
           }
-          throw err;
+          continue;
         }
       }
 
@@ -3939,20 +4311,33 @@ async function startServer() {
         }
       }
       roadmapCache.set(cacheKey, roadmap);
+      return roadmap as unknown as Record<string, unknown>;
+    };
 
+    const promise = executeRoadmap();
+    inFlightRoadmapPromises.set(cacheKey, promise);
+
+    try {
+      const roadmap = await promise;
       res.json(roadmap);
     } catch (err) {
       const mapped = mapGeminiErrorMessage(err, preferredLanguage);
+      if (mapped.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+      }
       if (mapped.errorCode === 'timeout' || mapped.errorCode === 'quota') {
-        console.warn('[LUC AI Study Roadmap Notice]', mapped.errorCode, err instanceof Error ? err.message : err);
+        console.warn('[LUC AI Study Roadmap Notice]', mapped.errorCode, mapped.status);
       } else {
         console.error('[LUC AI Study Roadmap Error]', err);
       }
       res.status(mapped.status).json({
         error: mapped.message,
         errorCode: mapped.errorCode,
+        quotaCause: mapped.quotaCause,
         retryAfterSeconds: mapped.retryAfterSeconds,
       });
+    } finally {
+      inFlightRoadmapPromises.delete(cacheKey);
     }
   });
 
@@ -4065,6 +4450,7 @@ async function startServer() {
 
     const ALLOWED_INLINE_MIME_TYPES = new Set([
       'image/jpeg',
+      'image/jpg',
       'image/png',
       'image/webp',
       'image/gif',
@@ -4084,8 +4470,9 @@ async function startServer() {
           typeof att.name === 'string' && att.name.trim()
             ? att.name.trim().slice(0, 120)
             : 'anexo';
-        const mimeType =
+        const rawMime =
           typeof att.mimeType === 'string' ? att.mimeType.trim().toLowerCase() : '';
+        const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
 
         if (
           typeof att.base64Data === 'string' &&
@@ -4099,6 +4486,16 @@ async function startServer() {
               data: att.base64Data,
             },
           });
+        } else if (typeof att.id === 'string' && att.id.trim()) {
+          const loaded = await loadUserChatImageBytes(att.id.trim(), authUser.uid);
+          if (loaded) {
+            attachmentParts.push({
+              inlineData: {
+                mimeType: loaded.mimeType === 'image/jpg' ? 'image/jpeg' : loaded.mimeType,
+                data: loaded.base64Data,
+              },
+            });
+          }
         } else if (typeof att.textContent === 'string' && att.textContent.trim().length > 0) {
           attachmentParts.push({
             text: `[Conteúdo do ficheiro anexado: ${name}]\n\`\`\`\n${att.textContent.slice(0, 16000)}\n\`\`\``,
@@ -4148,6 +4545,22 @@ async function startServer() {
       responseLanguage
     );
 
+    const fairLimit = geminiController.checkAndConsumeUserRateLimit(authUser.uid, 'chat');
+    if (!fairLimit.allowed) {
+      if (chatDedupeKey) inFlightChatRequests.delete(chatDedupeKey);
+      res.setHeader('Retry-After', String(fairLimit.retryAfterSeconds));
+      res.status(429).json({
+        errorCode: 'quota',
+        quotaCause: 'user_limit',
+        retryAfterSeconds: fairLimit.retryAfterSeconds,
+        error:
+          targetLanguage === 'en'
+            ? `You've sent many messages quickly. Please wait ~${fairLimit.retryAfterSeconds}s before continuing.`
+            : `Enviaste várias mensagens seguidas. Aguarda ~${fairLimit.retryAfterSeconds}s antes de enviar a próxima.`,
+      });
+      return;
+    }
+
     const requestStartedAt = performance.now();
     const deadlineAt = requestStartedAt + TOTAL_CHAT_DEADLINE_MS;
     const ai = getGeminiClient(apiKey, attachmentParts.length > 0 ? 'v1beta' : undefined);
@@ -4162,21 +4575,6 @@ async function startServer() {
     let clientAborted = false;
     let activeModelAbort: AbortController | null = null;
     const queueAbort = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded && !res.writableFinished) {
-        clientAborted = true;
-        queueAbort.abort();
-        activeModelAbort?.abort();
-      }
-    });
-
-    const releaseChatSlot = await acquireUserChatSlot(authUser.uid, queueAbort.signal).catch(
-      () => null
-    );
-    if (!releaseChatSlot || clientAborted || res.writableEnded) {
-      if (chatDedupeKey) inFlightChatRequests.delete(chatDedupeKey);
-      return;
-    }
 
     const writeSse = (payload: string) => {
       if (clientAborted || res.writableEnded) return;
@@ -4188,6 +4586,27 @@ async function startServer() {
     };
 
     writeSse(': stream-open\n\n');
+    const heartbeatTimer = setInterval(() => {
+      writeSse(': keep-alive\n\n');
+    }, 7_000);
+
+    res.on('close', () => {
+      clearInterval(heartbeatTimer);
+      if (!res.writableEnded && !res.writableFinished) {
+        clientAborted = true;
+        queueAbort.abort();
+        activeModelAbort?.abort();
+      }
+    });
+
+    const releaseChatSlot = await acquireUserChatSlot(authUser.uid, queueAbort.signal).catch(
+      () => null
+    );
+    if (!releaseChatSlot || clientAborted || res.writableEnded) {
+      clearInterval(heartbeatTimer);
+      if (chatDedupeKey) inFlightChatRequests.delete(chatDedupeKey);
+      return;
+    }
 
     const contents: Array<{ role: 'user' | 'model'; parts: ContentPart[] }> =
       sanitizedMessages.map((msg, index) => {
@@ -4205,6 +4624,14 @@ async function startServer() {
         };
       });
 
+    const latestUserContent =
+      [...sanitizedMessages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const needsDetailedFormatting =
+      attachmentParts.length > 0 ||
+      /[=^∫∑√]|(?:\\frac|\\sqrt|\$\$)|(?:\b(?:equa[çc][aã]o|c[aá]lculo|f[oó]rmula|derivada|integral|matriz|f[ií]sica|qu[ií]mica|reac?[çc][aã]o|estenometria|estequiometria|algoritmo|programa[çc][aã]o|python|javascript|typescript|sql|c[oó]digo|exerc[ií]cio)\b)/i.test(
+        latestUserContent
+      );
+
     const systemInstruction = buildSystemInstruction(
       categoryId,
       preferredLanguage,
@@ -4214,6 +4641,7 @@ async function startServer() {
         responseLanguageMode: responseLanguage,
         responseStyle,
         customInstructions,
+        needsDetailedFormatting,
       }
     );
 
@@ -4241,7 +4669,7 @@ async function startServer() {
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let totalTimer: ReturnType<typeof setTimeout> | undefined;
 
-      const remainingBeforeStart = Math.max(2000, Math.round(deadlineAt - performance.now()));
+      const remainingBeforeStart = Math.max(2500, Math.round(deadlineAt - performance.now()));
       totalTimer = setTimeout(() => {
         timedOutReason = `Timeout: limite de resposta atingido (${TOTAL_CHAT_DEADLINE_MS}ms).`;
         modelAbort.abort(new Error(timedOutReason));
@@ -4249,7 +4677,7 @@ async function startServer() {
 
       const resetIdleTimer = (ms: number, reason: string) => {
         if (idleTimer !== undefined) clearTimeout(idleTimer);
-        const boundedMs = Math.min(ms, Math.max(1500, Math.round(deadlineAt - performance.now())));
+        const boundedMs = Math.min(ms, Math.max(2000, Math.round(deadlineAt - performance.now())));
         idleTimer = setTimeout(() => {
           timedOutReason = reason;
           modelAbort.abort(new Error(reason));
@@ -4289,7 +4717,6 @@ async function startServer() {
             fullText += piece;
             writeSse(`data: ${JSON.stringify({ text: piece })}\n\n`);
           } else if (chunk.candidates?.length) {
-            // Model emitted reasoning/progress chunk before visible text; keep stream alive
             resetIdleTimer(
               receivedFirstChunk ? STREAM_IDLE_TIMEOUT_MS : firstChunkTimeoutMs,
               `Timeout ao aguardar continuação (${modelName}).`
@@ -4317,12 +4744,13 @@ async function startServer() {
             incompleteReason: 'cancelled',
           };
         }
-        if (receivedFirstChunk && fullText.trim().length > 0 && timedOutReason) {
+        if (receivedFirstChunk && fullText.trim().length > 0) {
           return {
             fullText,
             ttftMs,
             emittedAny: true,
-            incompleteReason: timedOutReason,
+            incompleteReason:
+              timedOutReason || 'A ligação foi interrompida antes do fim da resposta.',
           };
         }
         if (timedOutReason) {
@@ -4354,7 +4782,7 @@ async function startServer() {
       for (let i = 0; i < modelsToTry.length; i++) {
         const candidate = modelsToTry[i];
         const remainingMs = deadlineAt - performance.now();
-        if (remainingMs < 2000 && i > 0) {
+        if (remainingMs < 3000 && i > 0) {
           break;
         }
         const firstChunkLimit =
@@ -4362,81 +4790,73 @@ async function startServer() {
             ? FIRST_CHUNK_TIMEOUT_MS
             : FALLBACK_FIRST_CHUNK_TIMEOUT_MS;
 
-        let candidateSucceeded = false;
-        for (let attempt = 0; attempt <= 1; attempt += 1) {
-          try {
-            usedModel = candidate.model;
-            result = await streamWithModel(
-              candidate.model,
-              candidate.thinkingLevel,
-              firstChunkLimit
-            );
-            if (!result.fullText.trim()) {
-              throw new Error(`Resposta vazia do modelo ${candidate.model}.`);
-            }
-            lastErr = null;
-            candidateSucceeded = true;
-            break;
-          } catch (err) {
-            lastErr = err;
-            const retryAfterSec = extractRetryAfterSec(err);
-            if (
-              attempt === 0 &&
-              !clientAborted &&
-              !emittedAnyChunk &&
-              isTransientUpstreamError(err) &&
-              deadlineAt - performance.now() >= 4500 &&
-              (!retryAfterSec || retryAfterSec <= 3)
-            ) {
-              const jitterMs = 600 + Math.round(Math.random() * 450);
-              const waitMs = Math.min(1800, (retryAfterSec ?? 0) * 1000 || jitterMs);
+        const hasFallbackCandidate = i + 1 < modelsToTry.length;
+
+        try {
+          usedModel = candidate.model;
+          const { value } = await geminiController.runWithQueueAndBackoff({
+            uid: authUser.uid,
+            endpoint: '/api/chat',
+            model: candidate.model,
+            priority: 2,
+            maxRetries: hasFallbackCandidate ? 1 : 2,
+            baseDelayMs: hasFallbackCandidate ? 450 : 600,
+            maxRetryWaitMs: hasFallbackCandidate ? 1_500 : 4_500,
+            skipRetryWaitOverMs: hasFallbackCandidate ? 2_000 : undefined,
+            deadlineAtMs: Date.now() + Math.max(4000, Math.round(deadlineAt - performance.now())),
+            signal: queueAbort.signal,
+            onRetry: ({ cause }) => {
               writeSse(
                 `data: ${JSON.stringify({
                   status: 'processing',
                   model: candidate.model,
+                  retrying: true,
+                  cause,
                 })}\n\n`
               );
-              await sleepAbortable(waitMs, queueAbort.signal).catch(() => {});
-              continue;
-            }
-            break;
-          }
-        }
-
-        if (candidateSucceeded) {
+            },
+            operation: async () => {
+              const streamResult = await streamWithModel(
+                candidate.model,
+                candidate.thinkingLevel,
+                firstChunkLimit
+              );
+              if (!streamResult.fullText.trim()) {
+                throw new Error(`Resposta vazia do modelo ${candidate.model}.`);
+              }
+              return streamResult;
+            },
+          });
+          result = value;
+          lastErr = null;
           break;
-        }
-
-        if (lastErr && isQuotaError(lastErr)) {
-          const rawErr = lastErr instanceof Error ? lastErr.message : String(lastErr);
-          const isDailyRpd =
-            rawErr.includes('RequestsPerDay') ||
-            rawErr.includes('free_tier_requests') ||
-            rawErr.includes('Please retry in');
-          if (candidate.model === PRIMARY_GEMINI_MODEL) {
-            primaryQuotaBlockedUntil = Date.now() + (isDailyRpd ? 30 * 60 * 1000 : 90_000);
-          } else if (candidate.model === FALLBACK_GEMINI_MODEL) {
-            fastLiteQuotaBlockedUntil = Date.now() + (isDailyRpd ? 15 * 60 * 1000 : 45_000);
+        } catch (err) {
+          lastErr = err;
+          if (clientAborted) {
+            throw err;
           }
+          const classified = classifyGeminiError(err);
+          if (classified.errorCode === 'validation' || classified.errorCode === 'auth') {
+            throw err;
+          }
+          if (
+            i + 1 < modelsToTry.length &&
+            !emittedAnyChunk &&
+            deadlineAt - performance.now() >= 3000
+          ) {
+            console.info(
+              `[LUC AI Chat] Switching from ${candidate.model} (${classified.httpStatus}/${classified.cause}) to ${modelsToTry[i + 1].model}`
+            );
+            writeSse(
+              `data: ${JSON.stringify({
+                status: 'processing',
+                model: modelsToTry[i + 1].model,
+              })}\n\n`
+            );
+            continue;
+          }
+          throw err;
         }
-        if (
-          i + 1 < modelsToTry.length &&
-          !clientAborted &&
-          !emittedAnyChunk &&
-          deadlineAt - performance.now() >= 2000
-        ) {
-          console.info(
-            `[LUC AI Chat] Switching from ${candidate.model} to ${modelsToTry[i + 1].model}`
-          );
-          writeSse(
-            `data: ${JSON.stringify({
-              status: 'processing',
-              model: modelsToTry[i + 1].model,
-            })}\n\n`
-          );
-          continue;
-        }
-        throw lastErr;
       }
 
       if (lastErr) {
@@ -4450,6 +4870,7 @@ async function startServer() {
             `data: ${JSON.stringify({
               error: 'Não foi possível concluir a resposta desta vez. Podes tentar novamente!',
               errorCode: 'server',
+              httpStatus: 500,
             })}\n\n`
           );
         } else {
@@ -4477,19 +4898,22 @@ async function startServer() {
       if (clientAborted || res.writableEnded) return;
       const mapped = mapGeminiErrorMessage(err, targetLanguage);
       if (mapped.errorCode === 'timeout' || mapped.errorCode === 'quota') {
-        console.info('[LUC AI Gemini Notice]', mapped.errorCode, `status=${mapped.status}`);
+        console.info('[LUC AI Gemini Notice]', mapped.errorCode, `status=${mapped.status} cause=${mapped.quotaCause}`);
       } else {
-        console.error('[LUC AI Gemini Error]', err);
+        console.error('[LUC AI Gemini Error]', `status=${mapped.status} cause=${mapped.quotaCause}`, err);
       }
       writeSse(
         `data: ${JSON.stringify({
           error: mapped.message,
+          httpStatus: mapped.status,
           errorCode: mapped.errorCode,
+          quotaCause: mapped.quotaCause,
           retryAfterSeconds: mapped.retryAfterSeconds,
         })}\n\n`
       );
       res.end();
     } finally {
+      clearInterval(heartbeatTimer);
       if (chatDedupeKey) inFlightChatRequests.delete(chatDedupeKey);
       releaseChatSlot();
     }
@@ -4790,6 +5214,21 @@ async function startServer() {
       .filter(Boolean)
       .join('\n');
 
+    const fairLimit = geminiController.checkAndConsumeUserRateLimit(uid, 'media_light');
+    if (!fairLimit.allowed) {
+      res.setHeader('Retry-After', String(fairLimit.retryAfterSeconds));
+      res.status(429).json({
+        errorCode: 'quota',
+        quotaCause: 'user_limit',
+        retryAfterSeconds: fairLimit.retryAfterSeconds,
+        error:
+          targetLang === 'en'
+            ? `Many PDF document requests in a row. Please wait ~${fairLimit.retryAfterSeconds}s.`
+            : `Demasiados pedidos de documento PDF seguidos. Aguarda ~${fairLimit.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
     const ai = getGeminiClient(apiKey);
     const modelsToTry = getCandidateModels();
 
@@ -4799,73 +5238,87 @@ async function startServer() {
 
       for (const candidate of modelsToTry) {
         try {
-          const response = await ai.models.generateContent({
+          const { value } = await geminiController.runWithQueueAndBackoff({
+            uid,
+            endpoint: '/api/documents/generate',
             model: candidate.model,
-            contents: docPrompt,
-            config: {
-              thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
-              responseMimeType: 'application/json',
-              abortSignal: AbortSignal.timeout(26_000),
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  subtitle: { type: Type.STRING },
-                  abstract: { type: Type.STRING },
-                  sections: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        heading: { type: Type.STRING },
-                        subheading: { type: Type.STRING },
-                        paragraphs: { type: Type.ARRAY, items: { type: Type.STRING } },
-                        bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
-                        callout: { type: Type.STRING },
-                        table: {
+            priority: 1,
+            maxRetries: 2,
+            deadlineAtMs: Date.now() + 45_000,
+            operation: async () => {
+              const response = await ai.models.generateContent({
+                model: candidate.model,
+                contents: docPrompt,
+                config: {
+                  thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                  responseMimeType: 'application/json',
+                  abortSignal: AbortSignal.timeout(26_000),
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      subtitle: { type: Type.STRING },
+                      abstract: { type: Type.STRING },
+                      sections: {
+                        type: Type.ARRAY,
+                        items: {
                           type: Type.OBJECT,
                           properties: {
-                            caption: { type: Type.STRING },
-                            headers: { type: Type.ARRAY, items: { type: Type.STRING } },
-                            rows: {
-                              type: Type.ARRAY,
-                              items: { type: Type.ARRAY, items: { type: Type.STRING } },
+                            heading: { type: Type.STRING },
+                            subheading: { type: Type.STRING },
+                            paragraphs: { type: Type.ARRAY, items: { type: Type.STRING } },
+                            bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
+                            callout: { type: Type.STRING },
+                            table: {
+                              type: Type.OBJECT,
+                              properties: {
+                                caption: { type: Type.STRING },
+                                headers: { type: Type.ARRAY, items: { type: Type.STRING } },
+                                rows: {
+                                  type: Type.ARRAY,
+                                  items: { type: Type.ARRAY, items: { type: Type.STRING } },
+                                },
+                              },
+                              required: ['headers', 'rows'],
                             },
                           },
-                          required: ['headers', 'rows'],
+                          required: ['heading', 'paragraphs'],
                         },
                       },
-                      required: ['heading', 'paragraphs'],
+                      references: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      ...(includeDiagram
+                        ? {
+                            diagramTitle: { type: Type.STRING },
+                            diagramCaption: { type: Type.STRING },
+                            diagramSvg: { type: Type.STRING },
+                          }
+                        : {}),
                     },
+                    required: ['title', 'abstract', 'sections'],
                   },
-                  references: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  ...(includeDiagram
-                    ? {
-                        diagramTitle: { type: Type.STRING },
-                        diagramCaption: { type: Type.STRING },
-                        diagramSvg: { type: Type.STRING },
-                      }
-                    : {}),
                 },
-                required: ['title', 'abstract', 'sections'],
-              },
+              });
+
+              const rawText = (response.text ?? '')
+                .trim()
+                .replace(/^```json\s*/i, '')
+                .replace(/```$/i, '')
+                .trim();
+              if (!rawText) throw new Error('Resposta vazia ao estruturar PDF.');
+              return JSON.parse(rawText) as Record<string, unknown>;
             },
           });
 
-          const rawText = (response.text ?? '')
-            .trim()
-            .replace(/^```json\s*/i, '')
-            .replace(/```$/i, '')
-            .trim();
-          if (!rawText) throw new Error('Resposta vazia ao estruturar PDF.');
-          parsed = JSON.parse(rawText) as Record<string, unknown>;
+          parsed = value;
           lastErr = null;
           break;
         } catch (err) {
           lastErr = err;
-          if (isQuotaError(err)) continue;
-          if (String(err).includes('404') || String(err).includes('NOT_FOUND')) continue;
-          throw err;
+          const classified = classifyGeminiError(err);
+          if (classified.errorCode === 'validation' || classified.errorCode === 'auth') {
+            throw err;
+          }
+          continue;
         }
       }
 
@@ -5010,10 +5463,14 @@ async function startServer() {
       res.json({ document: documentPayload });
     } catch (err) {
       const mapped = mapGeminiErrorMessage(err, targetLang);
+      if (mapped.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+      }
       console.error('[LUC AI PDF Generate Error]', err);
       res.status(mapped.status).json({
         error: mapped.message,
         errorCode: mapped.errorCode,
+        quotaCause: mapped.quotaCause,
         retryAfterSeconds: mapped.retryAfterSeconds,
       });
     }
@@ -5577,11 +6034,12 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`LUC AI server listening on http://0.0.0.0:${PORT}`);
-    // Pre-warm Gemini clients & Firebase Admin Auth JWKS cache in background so first message has zero cold-start penalty
+    // Pre-warm Gemini clients, model compatibility probe & Firebase Admin Auth JWKS cache in background
     const apiKey = getConfiguredApiKey();
     if (apiKey) {
       getGeminiClient(apiKey);
       getGeminiClient(apiKey, 'v1beta');
+      void probeGeminiModelsAvailability(apiKey, true).catch(() => {});
     }
     void getAuth(adminApp)
       .verifyIdToken('warmup-invalid-token')

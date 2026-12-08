@@ -22,6 +22,7 @@ import {
   Loader2,
   LogOut,
   Mail,
+  Maximize2,
   Mic,
   Moon,
   MoreVertical,
@@ -69,6 +70,10 @@ import {
   updateUserPreferences,
 } from '../lib/firestoreService';
 import { getUiStrings } from '../lib/i18n';
+import {
+  saveLocalChatImage,
+  serializeUserImagesBlock,
+} from '../lib/chatImageStore';
 import {
   clearUserAiImageHistory,
   deleteAiImageBatch,
@@ -186,6 +191,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 import { SettingsModal, type SettingsTabId } from './SettingsModal';
 import { Sidebar } from './Sidebar';
 import { StudyGuideView } from './StudyGuideView';
+import { ImageLightboxModal, type LightboxImageItem } from './UserChatImages';
 import { VoiceConversationPanel } from './VoiceConversationPanel';
 import { WelcomeGrid } from './WelcomeGrid';
 import { WorkspaceHubModal } from './WorkspaceHubModal';
@@ -245,6 +251,7 @@ function serializeVisualMessage(visual: GeneratedVisual): string {
 function compactClientHistoryContent(content: string): string {
   const { body } = parseOfflineLocalAiTag(content);
   const withoutVisuals = body
+    .replace(/```luc-user-images[\s\S]*?```/gi, '[Imagem enviada pelo utilizador]')
     .replace(/```luc-ai-image[\s\S]*?```/gi, '[Imagens geradas com IA anteriormente]')
     .replace(/```luc-ai-video[\s\S]*?```/gi, '[Vídeo gerado com IA anteriormente]')
     .replace(/```luc-image[\s\S]*?```/gi, '[Ilustração educativa gerada anteriormente]')
@@ -299,36 +306,64 @@ function readBlobAsBase64(blob: Blob): Promise<string> {
   });
 }
 
-async function prepareImageAttachment(file: File): Promise<ComposerAttachment> {
-  const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
-  const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+function resolveNormalizedImageMime(file: File): string {
+  const raw = (file.type || '').trim().toLowerCase();
+  if (raw === 'image/jpg') return 'image/jpeg';
+  if (raw === 'image/jpeg' || raw === 'image/png' || raw === 'image/webp' || raw === 'image/gif') {
+    return raw;
+  }
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  return raw;
+}
 
-  if (file.size <= 900_000 && allowedMimes.has(file.type)) {
-    const base64Data = await readBlobAsBase64(file);
-    return {
-      id,
-      name: file.name,
-      mimeType: file.type,
-      size: file.size,
-      kind: 'image',
-      previewUrl: `data:${file.type};base64,${base64Data}`,
-      base64Data,
-    };
+async function prepareImageAttachment(file: File): Promise<ComposerAttachment> {
+  if (file.size > 15 * 1024 * 1024) {
+    throw new Error(`A imagem "${file.name}" excede o limite de 15 MB.`);
+  }
+  const normalizedMime = resolveNormalizedImageMime(file);
+  const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+  if (!allowedMimes.has(normalizedMime)) {
+    throw new Error(
+      `Formato não suportado para "${file.name}". Usa imagens JPG, JPEG, PNG ou WEBP.`
+    );
   }
 
+  const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const objectUrl = URL.createObjectURL(file);
+
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Formato de imagem inválido.'));
+      el.onerror = () => reject(new Error(`Não foi possível carregar a imagem "${file.name}".`));
       el.src = objectUrl;
     });
+    const naturalWidth = Math.max(1, img.naturalWidth || img.width || 1);
+    const naturalHeight = Math.max(1, img.naturalHeight || img.height || 1);
 
-    const maxDim = 1400;
-    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
-    const width = Math.max(1, Math.round(img.width * scale));
-    const height = Math.max(1, Math.round(img.height * scale));
+    if (file.size <= 1_600_000 && Math.max(naturalWidth, naturalHeight) <= 2048) {
+      const base64Data = await readBlobAsBase64(file);
+      return {
+        id,
+        name: file.name || 'imagem.png',
+        mimeType: normalizedMime,
+        size: file.size,
+        kind: 'image',
+        previewUrl: `data:${normalizedMime};base64,${base64Data}`,
+        base64Data,
+        width: naturalWidth,
+        height: naturalHeight,
+      };
+    }
+
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(naturalWidth, naturalHeight));
+    const width = Math.max(1, Math.round(naturalWidth * scale));
+    const height = Math.max(1, Math.round(naturalHeight * scale));
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -337,17 +372,26 @@ async function prepareImageAttachment(file: File): Promise<ComposerAttachment> {
     if (!ctx) throw new Error('Erro ao processar imagem.');
     ctx.drawImage(img, 0, 0, width, height);
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+    const outputMime =
+      normalizedMime === 'image/png' || normalizedMime === 'image/webp'
+        ? normalizedMime
+        : 'image/jpeg';
+    const dataUrl =
+      outputMime === 'image/png'
+        ? canvas.toDataURL('image/png')
+        : canvas.toDataURL(outputMime, 0.88);
     const commaIdx = dataUrl.indexOf(',');
     const base64Data = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
     return {
       id,
-      name: file.name,
-      mimeType: 'image/jpeg',
+      name: file.name || 'imagem.png',
+      mimeType: outputMime,
       size: Math.round((base64Data.length * 3) / 4),
       kind: 'image',
       previewUrl: dataUrl,
       base64Data,
+      width,
+      height,
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
@@ -498,11 +542,22 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   const [chatError, setChatError] = useState<string | null>(null);
   const [geminiCooldownUntil, setGeminiCooldownUntil] = useState<number>(0);
   const [lastFailedRequest, setLastFailedRequest] = useState<{
+    kind?: 'chat' | 'image';
     prompt: string;
     userMessageSaved: boolean;
     conversationId: string;
     studyLesson?: StudyLessonRequest;
     categoryId?: CategoryId;
+    attachments?: ComposerAttachment[];
+    imageConfig?: {
+      promptDetails?: string;
+      style?: AiImageStyleId;
+      aspectRatio?: AiImageAspectRatio;
+      resolution?: AiImageResolution;
+      provider?: string;
+      count?: AiImageCount;
+      highQuality?: boolean;
+    };
   } | null>(null);
 
   const [studyGuideCategory, setStudyGuideCategory] = useState<Exclude<
@@ -607,6 +662,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [composerLightboxIdx, setComposerLightboxIdx] = useState<number | null>(null);
   const [viewportHeight, setViewportHeight] = useState<number | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -1730,8 +1786,71 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     stopSpeaking: handleStopSpeaking,
   };
 
+  const uploadChatImageInBackground = useCallback(
+    async (att: ComposerAttachment): Promise<{ id: string; url: string } | null> => {
+      if (att.kind !== 'image' || !att.base64Data) return null;
+      await saveLocalChatImage({
+        id: att.id,
+        uid: user.uid,
+        name: att.name,
+        mimeType: att.mimeType,
+        base64Data: att.base64Data,
+        width: att.width,
+        height: att.height,
+        createdAt: Date.now(),
+      });
+
+      if (!isOnline) return null;
+
+      try {
+        const idToken = await getWarmIdToken();
+        const convId = activeConversationIdRef.current || draftConversationId;
+        const resp = await fetch('/api/chat/upload-image', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            mimeType: att.mimeType,
+            base64Data: att.base64Data,
+            name: att.name,
+            conversationId: convId,
+          }),
+        });
+        if (!resp.ok) return null;
+        const data = (await resp.json()) as { ok?: boolean; id?: string; url?: string };
+        if (data?.id && data?.url) {
+          await saveLocalChatImage({
+            id: data.id,
+            uid: user.uid,
+            name: att.name,
+            mimeType: att.mimeType,
+            base64Data: att.base64Data,
+            width: att.width,
+            height: att.height,
+            serverUrl: data.url,
+            createdAt: Date.now(),
+          });
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === att.id
+                ? { ...item, serverImageId: data.id, serverUrl: data.url }
+                : item
+            )
+          );
+          return { id: data.id, url: data.url };
+        }
+      } catch {
+        // Offline / transient fallback still keeps IndexedDB copy + inlineData
+      }
+      return null;
+    },
+    [draftConversationId, getWarmIdToken, isOnline, user.uid]
+  );
+
   const handleFilesSelected = async (
-    fileList: FileList | null,
+    fileList: FileList | File[] | null,
     mode: 'file' | 'image'
   ) => {
     if (!fileList || fileList.length === 0) return;
@@ -1746,10 +1865,16 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     const prepared: ComposerAttachment[] = [];
     for (const file of picked) {
       try {
-        const item =
-          mode === 'image'
-            ? await prepareImageAttachment(file)
-            : await prepareFileAttachment(file);
+        const isImgFile =
+          mode === 'image' ||
+          file.type.startsWith('image/') ||
+          /\.(jpg|jpeg|png|webp|gif)$/i.test(file.name);
+        const item = isImgFile
+          ? await prepareImageAttachment(file)
+          : await prepareFileAttachment(file);
+        if (item.kind === 'image' && item.base64Data) {
+          item.uploadPromise = uploadChatImageInBackground(item);
+        }
         prepared.push(item);
       } catch (err) {
         setChatError(
@@ -2020,6 +2145,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       provider?: string;
       count?: AiImageCount;
       skipUserSave?: boolean;
+      targetConvId?: string;
+      highQuality?: boolean;
     }
   ) => {
     const promptText = (overridePrompt ?? inputText).trim();
@@ -2030,7 +2157,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       return;
     }
 
-    const activeRef = overridePrompt ? null : aiRefImage;
+    const activeRef = overridePrompt && !overrideConfig?.targetConvId ? null : aiRefImage;
     if (activeRef && !aiRightsConfirmed) {
       setChatError(
         'Por favor confirma a caixa de direitos e permissão antes de transformar a fotografia de referência.'
@@ -2054,6 +2181,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     const resolutionToUse = overrideConfig?.resolution ?? aiImageResolution;
     const providerToUse = overrideConfig?.provider ?? aiImageProvider;
     const countToUse = overrideConfig?.count ?? aiImageCount;
+    const highQualityToUse =
+      overrideConfig?.highQuality ?? (aiImageHighQuality || resolutionToUse !== 'standard');
     const detailsToUse = (
       overrideConfig?.promptDetails ?? (overridePrompt ? '' : promptDetails)
     )
@@ -2071,6 +2200,31 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     abortControllerRef.current = controller;
     const timeoutId = window.setTimeout(() => controller.abort(new Error('timeout')), 90_000);
 
+    const refImageId = activeRef
+      ? `ref_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+      : null;
+    if (activeRef && refImageId) {
+      void saveLocalChatImage({
+        id: refImageId,
+        uid: user.uid,
+        name: activeRef.name,
+        mimeType: activeRef.mimeType,
+        base64Data: activeRef.base64Data,
+        createdAt: Date.now(),
+      });
+    }
+    const refImageBlock =
+      activeRef && refImageId
+        ? serializeUserImagesBlock([
+            {
+              id: refImageId,
+              mimeType: activeRef.mimeType,
+              name: activeRef.name,
+            },
+          ])
+        : '';
+    const userDisplayContent = [refImageBlock, boundedPrompt].filter(Boolean).join('\n\n');
+
     setChatError(null);
     setLastFailedRequest(null);
     setIsGenerating(true);
@@ -2078,16 +2232,11 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     setGeneratingAiVideo(false);
     setGeneratingVisual(false);
     setStreamingContent('');
-    setPendingUserMessage(
-      skipUserSave
-        ? null
-        : activeRef
-          ? `[Foto de referência: ${activeRef.name}]\n\n${boundedPrompt}`
-          : boundedPrompt
-    );
+    setPendingUserMessage(skipUserSave ? null : userDisplayContent);
     setPendingUserMessageId(null);
 
-    const targetConversationId = activeConversationId || draftConversationId;
+    const targetConversationId =
+      overrideConfig?.targetConvId || activeConversationId || draftConversationId;
     const existsInFirestore = Boolean(
       targetConversationId && conversations.some((c) => c.id === targetConversationId)
     );
@@ -2107,9 +2256,6 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
     const userMsgId = skipUserSave ? null : createNewMessageId();
     const modelMsgId = createNewMessageId();
     setPendingUserMessageId(userMsgId);
-    const userDisplayContent = activeRef
-      ? `[Anexos: imagem: ${activeRef.name}]\n\n${boundedPrompt}`
-      : boundedPrompt;
 
     try {
       const userSavePromise = skipUserSave
@@ -2149,32 +2295,40 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             : `img_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       activeImageIdempRef.current = { signature: imgSig, key: imageIdempotencyKey };
 
-      const idToken = await getWarmIdToken();
-      const response = await fetch('/api/ai-images', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          prompt: boundedPrompt,
-          promptDetails: detailsToUse || undefined,
-          conversationId: targetConversationId,
-          idempotencyKey: imageIdempotencyKey,
-          style: styleToUse,
-          aspectRatio: aspectToUse,
-          resolution: resolutionToUse,
-          provider: providerToUse,
-          count: countToUse,
-          highQuality: aiImageHighQuality || resolutionToUse !== 'standard',
-          preferredLanguage,
-          rightsConfirmed: activeRef ? aiRightsConfirmed : undefined,
-          referenceImage: activeRef
-            ? { mimeType: activeRef.mimeType, base64Data: activeRef.base64Data }
-            : undefined,
-        }),
-      });
+      const performImageFetch = async (forceRefresh: boolean) => {
+        const idToken = await getWarmIdToken(forceRefresh);
+        return fetch('/api/ai-images', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            prompt: boundedPrompt,
+            promptDetails: detailsToUse || undefined,
+            conversationId: targetConversationId,
+            idempotencyKey: imageIdempotencyKey,
+            style: styleToUse,
+            aspectRatio: aspectToUse,
+            resolution: resolutionToUse,
+            provider: providerToUse,
+            count: countToUse,
+            highQuality: highQualityToUse,
+            preferredLanguage,
+            rightsConfirmed: activeRef ? aiRightsConfirmed : undefined,
+            referenceImage: activeRef
+              ? { mimeType: activeRef.mimeType, base64Data: activeRef.base64Data }
+              : undefined,
+          }),
+        });
+      };
+
+      let response = await performImageFetch(false);
+      if (response.status === 401) {
+        idTokenRef.current = null;
+        response = await performImageFetch(true);
+      }
 
       const payload = (await response.json()) as {
         batchId?: string;
@@ -2344,6 +2498,21 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         return;
       }
       setPendingUserMessage(null);
+      setLastFailedRequest({
+        kind: 'image',
+        prompt: boundedPrompt,
+        userMessageSaved: !skipUserSave,
+        conversationId: targetConversationId,
+        imageConfig: {
+          promptDetails: detailsToUse,
+          style: styleToUse,
+          aspectRatio: aspectToUse,
+          resolution: resolutionToUse,
+          provider: providerToUse,
+          count: countToUse,
+          highQuality: highQualityToUse,
+        },
+      });
       setChatError(
         err instanceof DOMException && err.name === 'AbortError'
           ? 'A geração da imagem demorou mais do que o esperado. Tenta gerar 1 imagem ou ajustar o pedido.'
@@ -3108,7 +3277,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       };
       if (!response.ok || !payload.svg) {
         if (payload.errorCode === 'quota') {
-          setGeminiCooldownUntil(Date.now() + (payload.retryAfterSeconds ?? 45) * 1000);
+          const secs = Math.min(300, Math.max(2, Number(payload.retryAfterSeconds) || 30));
+          setGeminiCooldownUntil(Date.now() + secs * 1000);
         }
         throw new Error(
           payload.error || 'Estamos a fazer uma pequena pausa técnica na geração visual. Tenta novamente em instantes.'
@@ -3312,7 +3482,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
 
       if (!response.ok || !payload.document) {
         if (payload.errorCode === 'quota') {
-          setGeminiCooldownUntil(Date.now() + (payload.retryAfterSeconds ?? 45) * 1000);
+          const secs = Math.min(300, Math.max(2, Number(payload.retryAfterSeconds) || 30));
+          setGeminiCooldownUntil(Date.now() + secs * 1000);
         }
         throw new Error(
           payload.error || 'Não foi possível estruturar e gerar o documento PDF.'
@@ -3537,12 +3708,13 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
       resetHistory?: boolean;
       imageModeOverride?: boolean;
       videoModeOverride?: boolean;
+      attachmentsOverride?: ComposerAttachment[];
       onLessonComplete?: () => void;
     }
   ) => {
     const raw = overrideText ?? inputText;
     const trimmed = raw.trim();
-    const activeAttachments = overrideText ? [] : attachments;
+    const activeAttachments = options?.attachmentsOverride ?? (overrideText ? [] : attachments);
     if (
       (!trimmed && activeAttachments.length === 0) ||
       isGenerating ||
@@ -3832,8 +4004,12 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         }
         if (intent.kind === 'image') {
           await handleGenerateAiImage(trimmed, {
-            style: intent.inferredImageStyle,
-            aspectRatio: intent.inferredImageAspect,
+            style: intent.inferredImageStyle ?? 'photorealistic',
+            aspectRatio: intent.inferredImageAspect ?? '1:1',
+            resolution: 'standard',
+            count: intent.inferredImageCount ?? 1,
+            promptDetails: '',
+            highQuality: false,
           });
           return;
         }
@@ -3926,19 +4102,72 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
 
     const effectiveCategoryId = options?.categoryIdOverride ?? activeCategoryId;
     const skipUserSave = Boolean(options?.skipUserSave);
-    const attachmentHeader =
-      activeAttachments.length > 0
-        ? `[Anexos: ${activeAttachments
-            .map((a) => `${a.kind === 'image' ? 'imagem' : 'ficheiro'}: ${a.name}`)
-            .join(' | ')}]`
+
+    // Resolve any active background uploads (up to 2.5s) so stored messages carry permanent URLs
+    const resolvedAttachments: ComposerAttachment[] = await Promise.all(
+      activeAttachments.map(async (att) => {
+        if (att.kind === 'image' && !att.serverImageId && att.uploadPromise) {
+          try {
+            const uploaded = await Promise.race([
+              att.uploadPromise,
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500)),
+            ]);
+            if (uploaded) {
+              return { ...att, serverImageId: uploaded.id, serverUrl: uploaded.url };
+            }
+          } catch {
+            // Keep local IndexedDB ID fallback
+          }
+        }
+        return att;
+      })
+    );
+
+    const imageAtts = resolvedAttachments.filter((a) => a.kind === 'image');
+    const fileAtts = resolvedAttachments.filter((a) => a.kind === 'file');
+
+    for (const imgAtt of imageAtts) {
+      if (imgAtt.base64Data) {
+        const finalId = imgAtt.serverImageId || imgAtt.id;
+        void saveLocalChatImage({
+          id: finalId,
+          uid: user.uid,
+          name: imgAtt.name,
+          mimeType: imgAtt.mimeType,
+          base64Data: imgAtt.base64Data,
+          width: imgAtt.width,
+          height: imgAtt.height,
+          serverUrl: imgAtt.serverUrl,
+          createdAt: Date.now(),
+        });
+      }
+    }
+
+    const userImagesBlock =
+      imageAtts.length > 0
+        ? serializeUserImagesBlock(
+            imageAtts.map((a) => ({
+              id: a.serverImageId || a.id,
+              url: a.serverUrl,
+              mimeType: a.mimeType,
+              name: a.name,
+              width: a.width,
+              height: a.height,
+            }))
+          )
         : '';
-    const displayUserText = attachmentHeader
-      ? trimmed
-        ? `${attachmentHeader}\n\n${trimmed}`
-        : attachmentHeader
-      : trimmed;
+
+    const fileHeader =
+      fileAtts.length > 0
+        ? `[Anexos: ${fileAtts.map((a) => `ficheiro: ${a.name}`).join(' | ')}]`
+        : '';
+
+    const displayUserText = [userImagesBlock, fileHeader, trimmed].filter(Boolean).join('\n\n');
     const geminiPromptText =
-      trimmed || 'Analisa os ficheiros ou imagens anexados e explica o seu conteúdo de forma clara.';
+      trimmed ||
+      (imageAtts.length > 0
+        ? 'Analisa esta imagem em detalhe, interpreta todo o seu conteúdo e responde de forma clara e útil.'
+        : 'Analisa os ficheiros anexados e explica o seu conteúdo de forma clara.');
     const boundedText = displayUserText.slice(0, BLUEPRINT_LIMITS.MESSAGE_CONTENT_MAX);
 
     if (!overrideText) {
@@ -4017,7 +4246,10 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             role: m.role,
             content:
               idx === arr.length - 1
-                ? m.content.slice(0, 6000)
+                ? (
+                    m.content.replace(/```luc-user-images[\s\S]*?```/gi, '').trim() ||
+                    geminiPromptText
+                  ).slice(0, 6000)
                 : compactClientHistoryContent(m.content),
           }))
         : [
@@ -4046,7 +4278,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
         responseStyle: settingsRef.current.responseStyle,
         customInstructions: settingsRef.current.customInstructions,
         studyLesson: options?.studyLesson,
-        attachments: activeAttachments.map((att) => ({
+        attachments: resolvedAttachments.map((att) => ({
+          id: att.serverImageId || att.id,
           name: att.name,
           mimeType: att.mimeType,
           kind: att.kind,
@@ -4080,11 +4313,13 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
           const errJson = (await response.json()) as {
             error?: string;
             errorCode?: string;
+            httpStatus?: number;
             retryAfterSeconds?: number;
           };
           if (errJson.error) errorMessage = errJson.error;
           if (errJson.errorCode === 'quota') {
-            setGeminiCooldownUntil(Date.now() + (errJson.retryAfterSeconds ?? 60) * 1000);
+            const secs = Math.min(12, Math.max(2, Number(errJson.retryAfterSeconds) || 8));
+            setGeminiCooldownUntil(Date.now() + secs * 1000);
           }
         } catch {
           // Ignore
@@ -4156,6 +4391,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
           text?: string;
           error?: string;
           errorCode?: string;
+          httpStatus?: number;
+          quotaCause?: string;
           retryAfterSeconds?: number;
           done?: boolean;
           incomplete?: boolean;
@@ -4163,6 +4400,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
           ttftMs?: number | null;
           totalMs?: number;
           model?: string;
+          retrying?: boolean;
         };
         try {
           parsed = JSON.parse(jsonStr);
@@ -4172,7 +4410,8 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
 
         if (parsed.error) {
           if (parsed.errorCode === 'quota') {
-            setGeminiCooldownUntil(Date.now() + (parsed.retryAfterSeconds ?? 60) * 1000);
+            const secs = Math.min(12, Math.max(2, Number(parsed.retryAfterSeconds) || 8));
+            setGeminiCooldownUntil(Date.now() + secs * 1000);
           }
           throw new Error(parsed.error);
         }
@@ -4432,15 +4671,14 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             ? err.message
             : 'Ocorreu uma instabilidade temporária ao processar o pedido. Verifica a ligação e tenta novamente.';
       setChatError(msg);
-      if (activeAttachments.length === 0) {
-        setLastFailedRequest({
-          prompt: boundedText,
-          userMessageSaved,
-          conversationId: targetConversationId,
-          studyLesson: options?.studyLesson,
-          categoryId: effectiveCategoryId,
-        });
-      }
+      setLastFailedRequest({
+        prompt: trimmed || geminiPromptText,
+        userMessageSaved,
+        conversationId: targetConversationId,
+        studyLesson: options?.studyLesson,
+        categoryId: effectiveCategoryId,
+        attachments: resolvedAttachments.length > 0 ? resolvedAttachments : undefined,
+      });
     } finally {
       if (streamRafId !== null) {
         window.cancelAnimationFrame(streamRafId);
@@ -5103,14 +5341,24 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                       <button
                         type="button"
                         disabled={isGenerating}
-                        onClick={() =>
+                        onClick={() => {
+                          setGeminiCooldownUntil(0);
+                          if (lastFailedRequest.kind === 'image') {
+                            void handleGenerateAiImage(lastFailedRequest.prompt, {
+                              ...lastFailedRequest.imageConfig,
+                              skipUserSave: lastFailedRequest.userMessageSaved,
+                              targetConvId: lastFailedRequest.conversationId,
+                            });
+                            return;
+                          }
                           void handleSendMessage(lastFailedRequest.prompt, {
                             skipUserSave: lastFailedRequest.userMessageSaved,
                             targetConvId: lastFailedRequest.conversationId,
                             studyLesson: lastFailedRequest.studyLesson,
                             categoryIdOverride: lastFailedRequest.categoryId,
-                          })
-                        }
+                            attachmentsOverride: lastFailedRequest.attachments,
+                          });
+                        }}
                         className="shrink-0 min-h-[38px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5 self-start sm:self-auto"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
@@ -5220,7 +5468,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
 
               {pendingUserMessage &&
                 (!pendingUserMessageId || !messages.some((m) => m.id === pendingUserMessageId)) && (
-                  <MessageBubble role="user" content={pendingUserMessage} />
+                  <MessageBubble uid={user.uid} role="user" content={pendingUserMessage} />
                 )}
 
               {(isGenerating ||
@@ -5331,14 +5579,24 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                     <button
                       type="button"
                       disabled={isGenerating}
-                      onClick={() =>
+                      onClick={() => {
+                        setGeminiCooldownUntil(0);
+                        if (lastFailedRequest.kind === 'image') {
+                          void handleGenerateAiImage(lastFailedRequest.prompt, {
+                            ...lastFailedRequest.imageConfig,
+                            skipUserSave: lastFailedRequest.userMessageSaved,
+                            targetConvId: lastFailedRequest.conversationId,
+                          });
+                          return;
+                        }
                         void handleSendMessage(lastFailedRequest.prompt, {
                           skipUserSave: lastFailedRequest.userMessageSaved,
                           targetConvId: lastFailedRequest.conversationId,
                           studyLesson: lastFailedRequest.studyLesson,
                           categoryIdOverride: lastFailedRequest.categoryId,
-                        })
-                      }
+                          attachmentsOverride: lastFailedRequest.attachments,
+                        });
+                      }}
                       className="shrink-0 min-h-[38px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5 self-start sm:self-auto"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
@@ -5402,7 +5660,7 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             ref={imageInputRef}
             type="file"
             multiple
-            accept="image/*"
+            accept="image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
             onChange={(e) => {
               void handleFilesSelected(e.target.files, 'image');
               e.target.value = '';
@@ -5491,51 +5749,111 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
             }}
             className="w-full max-w-4xl xl:max-w-5xl mx-auto"
           >
-            <div className="relative rounded-[28px] bg-[#F3F5FA] dark:bg-[#0E162D] border border-slate-200/90 dark:border-white/12 focus-within:border-indigo-400/75 dark:focus-within:border-indigo-400/65 shadow-[0_4px_20px_rgba(15,23,42,0.06)] dark:shadow-[0_14px_38px_rgba(2,6,23,0.68)] px-2 sm:px-2.5 py-1.5 transition-all">
-              {/* Attached Files & Images Preview Strip Inside Capsule */}
+            <div
+              className="relative rounded-[28px] bg-[#F3F5FA] dark:bg-[#0E162D] border border-slate-200/90 dark:border-white/12 focus-within:border-indigo-400/75 dark:focus-within:border-indigo-400/65 shadow-[0_4px_20px_rgba(15,23,42,0.06)] dark:shadow-[0_14px_38px_rgba(2,6,23,0.68)] px-2 sm:px-2.5 py-1.5 transition-all"
+              onDragOver={(e) => {
+                if (e.dataTransfer?.types?.includes('Files')) {
+                  e.preventDefault();
+                }
+              }}
+              onDrop={(e) => {
+                if (e.dataTransfer?.files?.length) {
+                  e.preventDefault();
+                  void handleFilesSelected(e.dataTransfer.files, 'file');
+                }
+              }}
+            >
+              {/* Attached Images & Files Preview Strip Inside Capsule */}
               {attachments.length > 0 && (
-                <div className="flex flex-wrap gap-2 px-1.5 pt-1 pb-2.5 mb-1.5 border-b border-slate-200/80 dark:border-white/8">
-                  {attachments.map((att) => (
-                    <div
-                      key={att.id}
-                      className="relative group flex items-center gap-2 rounded-xl bg-white dark:bg-[#070B19] border border-slate-200 dark:border-white/12 p-1.5 pr-7 max-w-[210px]"
-                    >
-                      {att.kind === 'image' && att.previewUrl ? (
-                        <img
-                          src={att.previewUrl}
-                          alt={att.name}
-                          className="w-9 h-9 rounded-lg object-cover shrink-0 border border-slate-200 dark:border-white/10"
-                        />
-                      ) : (
+                <div className="flex flex-wrap items-end gap-2.5 px-2 pt-2 pb-3 mb-1.5 border-b border-slate-200/80 dark:border-white/8">
+                  {attachments.map((att) =>
+                    att.kind === 'image' && att.previewUrl ? (
+                      <div
+                        key={att.id}
+                        className="relative group rounded-2xl overflow-hidden bg-white dark:bg-[#070B19] border border-slate-200/90 dark:border-white/15 shadow-xs"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const imageAtts = attachments.filter(
+                              (a) => a.kind === 'image' && a.previewUrl
+                            );
+                            const idx = imageAtts.findIndex((a) => a.id === att.id);
+                            setComposerLightboxIdx(idx >= 0 ? idx : 0);
+                          }}
+                          aria-label={`Ampliar ${att.name}`}
+                          className="block focus:outline-none"
+                        >
+                          <img
+                            src={att.previewUrl}
+                            alt={att.name}
+                            className="h-24 sm:h-28 w-auto max-w-[180px] object-cover block rounded-2xl transition-transform duration-150 group-hover:scale-[1.02]"
+                          />
+                          <span className="pointer-events-none absolute bottom-1.5 left-1.5 opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded-lg bg-black/65 text-white">
+                            <Maximize2 className="w-3 h-3" />
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveAttachment(att.id)}
+                          aria-label={`Remover ${att.name}`}
+                          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/65 hover:bg-rose-600 text-white flex items-center justify-center transition-colors shadow-sm"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div
+                        key={att.id}
+                        className="relative group flex items-center gap-2 rounded-xl bg-white dark:bg-[#070B19] border border-slate-200 dark:border-white/12 p-1.5 pr-7 max-w-[210px]"
+                      >
                         <div className="w-9 h-9 rounded-lg bg-teal-500/15 border border-teal-400/25 flex items-center justify-center shrink-0">
                           <FileText className="w-4 h-4 text-teal-600 dark:text-teal-300" />
                         </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
-                          {att.name}
-                        </p>
-                        <p className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          {att.kind === 'image' ? 'Imagem' : 'Ficheiro'} ·{' '}
-                          {att.size < 1024
-                            ? `${att.size} B`
-                            : att.size < 1024 * 1024
-                              ? `${Math.round(att.size / 1024)} KB`
-                              : `${(att.size / (1024 * 1024)).toFixed(1)} MB`}
-                        </p>
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+                            {att.name}
+                          </p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            Ficheiro ·{' '}
+                            {att.size < 1024
+                              ? `${att.size} B`
+                              : att.size < 1024 * 1024
+                                ? `${Math.round(att.size / 1024)} KB`
+                                : `${(att.size / (1024 * 1024)).toFixed(1)} MB`}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveAttachment(att.id)}
+                          aria-label={`Remover ${att.name}`}
+                          className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-200 dark:bg-white/10 hover:bg-rose-500/80 text-slate-700 dark:text-slate-200 hover:text-white flex items-center justify-center transition-colors"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveAttachment(att.id)}
-                        aria-label={`Remover ${att.name}`}
-                        className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-200 dark:bg-white/10 hover:bg-rose-500/80 text-slate-700 dark:text-slate-200 hover:text-white flex items-center justify-center transition-colors"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-                  ))}
+                    )
+                  )}
                 </div>
               )}
+
+              <ImageLightboxModal
+                images={attachments
+                  .filter((a): a is ComposerAttachment & { previewUrl: string } =>
+                    a.kind === 'image' && Boolean(a.previewUrl)
+                  )
+                  .map(
+                    (a): LightboxImageItem => ({
+                      id: a.id,
+                      src: a.previewUrl,
+                      name: a.name,
+                      mimeType: a.mimeType,
+                    })
+                  )}
+                activeIndex={composerLightboxIdx}
+                onChangeIndex={setComposerLightboxIdx}
+                onClose={() => setComposerLightboxIdx(null)}
+              />
 
               {/* Integrated Real AI Image Generation Studio */}
               {!voicePanelOpen && imageMode && (
@@ -5818,6 +6136,17 @@ export function ChatWorkspace({ user, profile }: ChatWorkspaceProps) {
                       setTimeout(() => {
                         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
                       }, 220);
+                    }
+                  }}
+                  onPaste={(e) => {
+                    const items = Array.from(e.clipboardData?.items ?? []);
+                    const pastedImages = items
+                      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+                      .map((it) => it.getAsFile())
+                      .filter((f): f is File => Boolean(f));
+                    if (pastedImages.length > 0) {
+                      e.preventDefault();
+                      void handleFilesSelected(pastedImages, 'image');
                     }
                   }}
                   onKeyDown={(e) => {

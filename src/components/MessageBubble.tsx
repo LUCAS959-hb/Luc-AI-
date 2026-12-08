@@ -21,6 +21,7 @@ import {
   ThumbsUp,
   Volume2,
 } from 'lucide-react';
+import { parseUserMessageContent } from '../lib/chatImageStore';
 import { parseOfflineLocalAiTag } from '../lib/localAiModels';
 import {
   latexToReadablePlainText,
@@ -39,6 +40,7 @@ import { GeneratedImagesCard } from './GeneratedImagesCard';
 import { GeneratedPdfCard } from './GeneratedPdfCard';
 import { GeneratedVideoCard } from './GeneratedVideoCard';
 import { LucLogo } from './LucLogo';
+import { UserChatImages } from './UserChatImages';
 import { VisualDiagramCard } from './VisualDiagramCard';
 
 interface MarkdownErrorBoundaryProps {
@@ -363,49 +365,47 @@ function MessageBubbleComponent({
   };
 
   const userParsed = useMemo(() => {
-    if (role !== 'user') return { attachments: [] as Array<{ kind: 'image' | 'file'; name: string }>, body: content };
-    const match = /^\[Anexos:\s*([^\]]+)\]\s*\n?([\s\S]*)$/i.exec(content);
-    if (!match) {
-      return { attachments: [] as Array<{ kind: 'image' | 'file'; name: string }>, body: content };
+    if (role !== 'user') {
+      return {
+        images: [],
+        legacyAttachments: [] as Array<{ kind: 'image' | 'file'; name: string }>,
+        body: content,
+      };
     }
-    const items = match[1]
-      .split('|')
-      .map((raw) => raw.trim())
-      .filter(Boolean)
-      .map((entry) => {
-        if (entry.toLowerCase().startsWith('imagem:')) {
-          return { kind: 'image' as const, name: entry.slice(7).trim() };
-        }
-        if (entry.toLowerCase().startsWith('ficheiro:')) {
-          return { kind: 'file' as const, name: entry.slice(9).trim() };
-        }
-        return { kind: 'file' as const, name: entry };
-      });
-    return { attachments: items, body: match[2].trim() };
+    return parseUserMessageContent(content);
   }, [content, role]);
 
   if (role === 'user') {
+    const hasImages = userParsed.images.length > 0;
+    const hasLegacyFiles = userParsed.legacyAttachments.length > 0;
+    const hasTextBubble = Boolean(userParsed.body) || hasLegacyFiles;
+
     return (
       <div className="flex justify-end w-full luc-animate-in">
-        <div className="max-w-[85%] sm:max-w-[74%] rounded-[24px] px-4 py-2.5 sm:px-5 sm:py-3 bg-[#EAEFFF] dark:bg-[#192347] text-slate-900 dark:text-slate-50 border border-indigo-200/70 dark:border-indigo-400/20 text-[15px] leading-relaxed whitespace-pre-wrap break-words space-y-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-          {userParsed.attachments.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {userParsed.attachments.map((att, idx) => (
-                <span
-                  key={`${att.name}_${idx}`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white/80 dark:bg-black/25 border border-indigo-200/80 dark:border-white/15 text-xs text-slate-800 dark:text-white/95 max-w-full"
-                >
-                  {att.kind === 'image' ? (
-                    <ImageIcon className="w-3.5 h-3.5 text-indigo-600 dark:text-teal-300 shrink-0" />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 text-teal-600 dark:text-teal-200 shrink-0" />
-                  )}
-                  <span className="truncate max-w-[200px]">{att.name}</span>
-                </span>
-              ))}
+        <div className="max-w-[88%] sm:max-w-[74%] flex flex-col items-end gap-2">
+          {hasImages && <UserChatImages uid={uid} images={userParsed.images} />}
+          {hasTextBubble && (
+            <div className="rounded-[24px] px-4 py-2.5 sm:px-5 sm:py-3 bg-[#EAEFFF] dark:bg-[#192347] text-slate-900 dark:text-slate-50 border border-indigo-200/70 dark:border-indigo-400/20 text-[15px] leading-relaxed whitespace-pre-wrap break-words space-y-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+              {hasLegacyFiles && (
+                <div className="flex flex-wrap gap-1.5">
+                  {userParsed.legacyAttachments.map((att, idx) => (
+                    <span
+                      key={`${att.name}_${idx}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white/80 dark:bg-black/25 border border-indigo-200/80 dark:border-white/15 text-xs text-slate-800 dark:text-white/95 max-w-full"
+                    >
+                      {att.kind === 'image' ? (
+                        <ImageIcon className="w-3.5 h-3.5 text-indigo-600 dark:text-teal-300 shrink-0" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 text-teal-600 dark:text-teal-200 shrink-0" />
+                      )}
+                      <span className="truncate max-w-[200px]">{att.name}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {userParsed.body && <div>{userParsed.body}</div>}
             </div>
           )}
-          {userParsed.body && <div>{userParsed.body}</div>}
         </div>
       </div>
     );

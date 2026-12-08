@@ -245,6 +245,20 @@ export interface ComposerAttachment {
   previewUrl?: string;
   base64Data?: string;
   textContent?: string;
+  width?: number;
+  height?: number;
+  serverImageId?: string;
+  serverUrl?: string;
+  uploadPromise?: Promise<{ id: string; url: string } | null>;
+}
+
+export interface ChatUserImageMeta {
+  id: string;
+  url?: string;
+  mimeType: string;
+  name: string;
+  width?: number;
+  height?: number;
 }
 
 export type AiImageAspectRatio = '1:1' | '9:16' | '16:9';

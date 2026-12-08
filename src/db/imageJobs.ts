@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, inArray, ne, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import { imageJobs } from './schema.ts';
 import { getOrCreateUser } from './users.ts';
@@ -222,7 +222,7 @@ export async function listUserImageJobs(userId: string, limitCount = 60) {
   return db
     .select()
     .from(imageJobs)
-    .where(eq(imageJobs.userId, userId))
+    .where(and(eq(imageJobs.userId, userId), ne(imageJobs.provider, 'chat-upload')))
     .orderBy(desc(imageJobs.createdAt))
     .limit(Math.max(1, Math.min(100, limitCount)));
 }
@@ -256,6 +256,7 @@ export async function getUserImageQuotaStatsFromDb(
       .where(
         and(
           eq(imageJobs.userId, userId),
+          ne(imageJobs.provider, 'chat-upload'),
           gte(imageJobs.createdAt, oneHourAgo),
           inArray(imageJobs.status, countableStatuses)
         )
@@ -269,6 +270,7 @@ export async function getUserImageQuotaStatsFromDb(
       .where(
         and(
           eq(imageJobs.userId, userId),
+          ne(imageJobs.provider, 'chat-upload'),
           gte(imageJobs.createdAt, oneDayAgo),
           inArray(imageJobs.status, countableStatuses)
         )

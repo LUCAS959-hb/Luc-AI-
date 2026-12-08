@@ -207,12 +207,18 @@ export function mapAiVideoErrorDetailed(
   }
 
   if (
-    lower.includes('free_tier') ||
-    lower.includes('billing') ||
+    numericStatus === 402 ||
     lower.includes('budget_exceeded') ||
-    lower.includes('paid') ||
+    lower.includes('billing_not_active') ||
+    lower.includes('billing account') ||
+    lower.includes('billing must be enabled') ||
+    lower.includes('enable billing') ||
     lower.includes('limit: 0') ||
-    numericStatus === 402
+    (lower.includes('free_tier') &&
+      (lower.includes('limit: 0') ||
+        lower.includes('not enabled') ||
+        lower.includes('not available on free tier'))) ||
+    (numericStatus !== 429 && lower.includes('paid'))
   ) {
     return {
       status: 402,
@@ -230,10 +236,17 @@ export function mapAiVideoErrorDetailed(
     lower.includes('permission_denied') ||
     lower.includes('api_key_invalid') ||
     lower.includes('api key not valid') ||
+    lower.includes('unauthenticated') ||
     lower.includes('unauthorized')
   ) {
+    const authStatus =
+      numericStatus === 401
+        ? 401
+        : numericStatus === 403 || lower.includes('permission_denied')
+          ? 403
+          : 401;
     return {
-      status: 403,
+      status: authStatus,
       errorCode: 'auth',
       canRetry: false,
       message: isEn
@@ -298,7 +311,7 @@ export function mapAiVideoErrorDetailed(
 
   if (numericStatus === 404 || lower.includes('not_found')) {
     return {
-      status: 503,
+      status: 404,
       errorCode: 'server',
       canRetry: true,
       message: isEn

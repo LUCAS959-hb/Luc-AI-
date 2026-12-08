@@ -213,11 +213,18 @@ export function LibraryModal({
       .map((conv) => {
         const msgs = activeMessagesMap[conv.id] ?? getCachedMessages(uid, conv.id);
         const hasCode = msgs.some((m) => /```[a-z0-9]*/i.test(m.content) && !m.content.includes('```luc-image'));
-        const hasAttachments = msgs.some((m) => /^\[Anexos:/i.test(m.content));
+        const hasAttachments = msgs.some(
+          (m) => /^\[Anexos:/im.test(m.content) || m.content.includes('```luc-user-images')
+        );
         const isStudy = conv.categoryId !== 'general';
         const lastModelMsg = [...msgs].reverse().find((m) => m.role === 'model');
         const preview = lastModelMsg
-          ? lastModelMsg.content.replace(/```luc-image[\s\S]*?```/g, '[Diagrama gerado]').replace(/[#*`>]/g, '').trim().slice(0, 140)
+          ? lastModelMsg.content
+              .replace(/```luc-user-images[\s\S]*?```/g, '[Imagem enviada]')
+              .replace(/```luc-image[\s\S]*?```/g, '[Diagrama gerado]')
+              .replace(/[#*`>]/g, '')
+              .trim()
+              .slice(0, 140)
           : '';
         return {
           conv,

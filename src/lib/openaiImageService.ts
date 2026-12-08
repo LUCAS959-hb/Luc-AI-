@@ -277,93 +277,221 @@ export async function generateOrEditWithOpenAi(params: {
     );
   }
 
-  let selectedModel = params.requestedModel?.trim() || accountStatus.preferredModel;
-  if (
-    params.referenceImage &&
-    selectedModel &&
-    !isGptImageModel(selectedModel)
-  ) {
-    const gptModel = accountStatus.availableGptImageModels[0];
-    if (!gptModel) {
-      throw new Error(
-        'OPENAI_EDIT_UNSUPPORTED_MODEL: A conta OpenAI configurada não possui um modelo GPT Image (ex.: gpt-image-2.6 ou gpt-image-1.5) ativo para edição de imagens.'
-      );
+  const orderedCandidates: string[] = [];
+  const pushUnique = (id?: string | null) => {
+    const clean = id?.trim();
+    if (!clean) return;
+    if (params.referenceImage && !isGptImageModel(clean)) return;
+    if (!orderedCandidates.includes(clean)) {
+      orderedCandidates.push(clean);
     }
-    selectedModel = gptModel;
+  };
+
+  pushUnique(params.requestedModel);
+  pushUnique(accountStatus.preferredModel);
+  for (const m of accountStatus.availableGptImageModels) pushUnique(m);
+  if (!params.referenceImage) {
+    for (const m of accountStatus.allImageModels) pushUnique(m);
+    pushUnique('gpt-image-1.5');
+    pushUnique('dall-e-3');
   }
 
-  if (!selectedModel) {
+  if (orderedCandidates.length === 0) {
     throw new Error(
-      'OPENAI_NO_IMAGE_MODEL: Nenhum modelo OpenAI de geração de imagem disponível na conta configurada.'
+      params.referenceImage
+        ? 'OPENAI_EDIT_UNSUPPORTED_MODEL: A conta OpenAI configurada não possui um modelo GPT Image ativo para edição de imagens.'
+        : 'OPENAI_NO_IMAGE_MODEL: Nenhum modelo OpenAI de geração de imagem disponível na conta configurada.'
     );
   }
 
-  const size = mapSizeForOpenAiModel(selectedModel, params.aspectRatio);
-  const quality = mapQualityForOpenAiModel(
-    selectedModel,
-    params.resolution,
-    params.highQuality
-  );
   const timeoutMs = params.timeoutMs ?? 60_000;
 
-  if (params.referenceImage) {
-    // OpenAI /v1/images/edits (GPT Image models support multipart image editing)
-    const refBuf = Buffer.from(params.referenceImage.base64Data, 'base64');
-    const ext = params.referenceImage.mimeType.includes('jpeg')
-      ? 'jpg'
-      : params.referenceImage.mimeType.includes('webp')
-        ? 'webp'
-        : 'png';
+  const isNonRetryableSafetyOrAuth = (msg: string): boolean => {
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes('safety') ||
+      lower.includes('moderation') ||
+      lower.includes('policy') ||
+      lower.includes('prohibited') ||
+      lower.includes('invalid_api_key') ||
+      lower.includes('unauthorized') ||
+      lower.includes('insufficient_quota') ||
+      lower.includes('billing')
+    );
+  };
 
-    const editSingle = async (idx: number) => {
-      const resp = await fetchOpenAiWithRetry(
-        'https://api.openai.com/v1/images/edits',
-        () => {
-          const form = new FormData();
-          form.append('model', selectedModel!);
-          form.append('prompt', params.buildPromptForIndex(idx).slice(0, 32000));
-          form.append(
-            'image',
-            new Blob([refBuf], { type: params.referenceImage!.mimeType }),
-            `reference.${ext}`
+  const runForModel = async (selectedModel: string) => {
+    const size = mapSizeForOpenAiModel(selectedModel, params.aspectRatio);
+    const quality = mapQualityForOpenAiModel(
+      selectedModel,
+      params.resolution,
+      params.highQuality
+    );
+
+    if (params.referenceImage) {
+      const refBuf = Buffer.from(params.referenceImage.base64Data, 'base64');
+      const ext = params.referenceImage.mimeType.includes('jpeg')
+        ? 'jpg'
+        : params.referenceImage.mimeType.includes('webp')
+          ? 'webp'
+          : 'png';
+
+      const editSingle = async (idx: number) => {
+        const resp = await fetchOpenAiWithRetry(
+          'https://api.openai.com/v1/images/edits',
+          () => {
+            const form = new FormData();
+            form.append('model', selectedModel);
+            form.append('prompt', params.buildPromptForIndex(idx).slice(0, 32000));
+            form.append(
+              'image',
+              new Blob([refBuf], { type: params.referenceImage!.mimeType }),
+              `reference.${ext}`
+            );
+            form.append('size', size);
+            form.append('quality', quality);
+            if (isGptImageModel(selectedModel)) {
+              form.append('output_format', 'png');
+            }
+            return {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${params.openAiKey}`,
+              },
+              signal: AbortSignal.timeout(timeoutMs),
+              body: form,
+            };
+          },
+          1
+        );
+
+        const data = (await resp.json()) as {
+          data?: Array<{ b64_json?: string; url?: string }>;
+          error?: { message?: string; code?: string; type?: string };
+        };
+        const b64 = data.data?.[0]?.b64_json;
+        if (!resp.ok || !b64) {
+          throw new Error(
+            data.error?.message || `OPENAI_IMAGE_EDIT_HTTP_${resp.status}`
           );
-          form.append('size', size);
-          form.append('quality', quality);
-          if (isGptImageModel(selectedModel!)) {
-            form.append('output_format', 'png');
-          }
-          return {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${params.openAiKey}`,
-            },
-            signal: AbortSignal.timeout(timeoutMs),
-            body: form,
-          };
-        },
+        }
+        return {
+          index: idx,
+          mimeType: 'image/png',
+          base64Data: b64,
+          modelUsed: selectedModel,
+        };
+      };
+
+      const settled = await Promise.allSettled(
+        Array.from({ length: params.count }, (_, idx) => editSingle(idx))
+      );
+      const images: Array<{
+        index: number;
+        mimeType: string;
+        base64Data: string;
+        modelUsed: string;
+      }> = [];
+      let firstError: unknown = null;
+      for (const item of settled) {
+        if (item.status === 'fulfilled') images.push(item.value);
+        else if (!firstError) firstError = item.reason;
+      }
+      if (images.length === 0) {
+        throw firstError ?? new Error('OPENAI_EDIT_EMPTY_RESPONSE');
+      }
+      return { modelUsed: selectedModel, accountStatus, images };
+    }
+
+    if (isGptImageModel(selectedModel)) {
+      const resp = await fetchOpenAiWithRetry(
+        'https://api.openai.com/v1/images/generations',
+        () => ({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.openAiKey}`,
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify({
+            model: selectedModel,
+            prompt: params.buildPromptForIndex(0).slice(0, 32000),
+            n: params.count,
+            size,
+            quality,
+            output_format: 'png',
+          }),
+        }),
         1
       );
 
       const data = (await resp.json()) as {
-        data?: Array<{ b64_json?: string; url?: string }>;
+        data?: Array<{ b64_json?: string }>;
         error?: { message?: string; code?: string; type?: string };
       };
-      const b64 = data.data?.[0]?.b64_json;
-      if (!resp.ok || !b64) {
+      if (!resp.ok || !Array.isArray(data.data) || data.data.length === 0) {
         throw new Error(
-          data.error?.message || `OPENAI_IMAGE_EDIT_HTTP_${resp.status}`
+          data.error?.message || `OPENAI_IMAGE_HTTP_${resp.status}`
         );
+      }
+
+      const images = data.data
+        .map((entry, idx) =>
+          entry.b64_json
+            ? {
+                index: idx,
+                mimeType: 'image/png',
+                base64Data: entry.b64_json,
+                modelUsed: selectedModel,
+              }
+            : null
+        )
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      if (images.length === 0) {
+        throw new Error('OPENAI_EMPTY_IMAGE_RESPONSE');
+      }
+      return { modelUsed: selectedModel, accountStatus, images };
+    }
+
+    const genDallE = async (idx: number) => {
+      const resp = await fetchOpenAiWithRetry(
+        'https://api.openai.com/v1/images/generations',
+        () => ({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.openAiKey}`,
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify({
+            model: selectedModel,
+            prompt: params.buildPromptForIndex(idx).slice(0, 3900),
+            n: 1,
+            size,
+            quality,
+            response_format: 'b64_json',
+          }),
+        }),
+        1
+      );
+      const data = (await resp.json()) as {
+        data?: Array<{ b64_json?: string }>;
+        error?: { message?: string };
+      };
+      if (!resp.ok || !data.data?.[0]?.b64_json) {
+        throw new Error(data.error?.message || `OPENAI_IMAGE_HTTP_${resp.status}`);
       }
       return {
         index: idx,
         mimeType: 'image/png',
-        base64Data: b64,
-        modelUsed: selectedModel!,
+        base64Data: data.data[0].b64_json,
+        modelUsed: selectedModel,
       };
     };
 
     const settled = await Promise.allSettled(
-      Array.from({ length: params.count }, (_, idx) => editSingle(idx))
+      Array.from({ length: params.count }, (_, idx) => genDallE(idx))
     );
     const images: Array<{
       index: number;
@@ -377,116 +505,23 @@ export async function generateOrEditWithOpenAi(params: {
       else if (!firstError) firstError = item.reason;
     }
     if (images.length === 0) {
-      throw firstError ?? new Error('OPENAI_EDIT_EMPTY_RESPONSE');
+      throw firstError ?? new Error('OPENAI_EMPTY_IMAGE_RESPONSE');
     }
     return { modelUsed: selectedModel, accountStatus, images };
-  }
-
-  // OpenAI /v1/images/generations
-  if (isGptImageModel(selectedModel)) {
-    const resp = await fetchOpenAiWithRetry(
-      'https://api.openai.com/v1/images/generations',
-      () => ({
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.openAiKey}`,
-        },
-        signal: AbortSignal.timeout(timeoutMs),
-        body: JSON.stringify({
-          model: selectedModel,
-          prompt: params.buildPromptForIndex(0).slice(0, 32000),
-          n: params.count,
-          size,
-          quality,
-          output_format: 'png',
-        }),
-      }),
-      1
-    );
-
-    const data = (await resp.json()) as {
-      data?: Array<{ b64_json?: string }>;
-      error?: { message?: string; code?: string; type?: string };
-    };
-    if (!resp.ok || !Array.isArray(data.data) || data.data.length === 0) {
-      throw new Error(
-        data.error?.message || `OPENAI_IMAGE_HTTP_${resp.status}`
-      );
-    }
-
-    const images = data.data
-      .map((entry, idx) =>
-        entry.b64_json
-          ? {
-              index: idx,
-              mimeType: 'image/png',
-              base64Data: entry.b64_json,
-              modelUsed: selectedModel!,
-            }
-          : null
-      )
-      .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-    if (images.length === 0) {
-      throw new Error('OPENAI_EMPTY_IMAGE_RESPONSE');
-    }
-    return { modelUsed: selectedModel, accountStatus, images };
-  }
-
-  // Legacy dall-e-3 (supports n=1 per request)
-  const genDallE = async (idx: number) => {
-    const resp = await fetchOpenAiWithRetry(
-      'https://api.openai.com/v1/images/generations',
-      () => ({
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.openAiKey}`,
-        },
-        signal: AbortSignal.timeout(timeoutMs),
-        body: JSON.stringify({
-          model: selectedModel,
-          prompt: params.buildPromptForIndex(idx).slice(0, 3900),
-          n: 1,
-          size,
-          quality,
-          response_format: 'b64_json',
-        }),
-      }),
-      1
-    );
-    const data = (await resp.json()) as {
-      data?: Array<{ b64_json?: string }>;
-      error?: { message?: string };
-    };
-    if (!resp.ok || !data.data?.[0]?.b64_json) {
-      throw new Error(data.error?.message || `OPENAI_IMAGE_HTTP_${resp.status}`);
-    }
-    return {
-      index: idx,
-      mimeType: 'image/png',
-      base64Data: data.data[0].b64_json,
-      modelUsed: selectedModel!,
-    };
   };
 
-  const settled = await Promise.allSettled(
-    Array.from({ length: params.count }, (_, idx) => genDallE(idx))
-  );
-  const images: Array<{
-    index: number;
-    mimeType: string;
-    base64Data: string;
-    modelUsed: string;
-  }> = [];
-  let firstError: unknown = null;
-  for (const item of settled) {
-    if (item.status === 'fulfilled') images.push(item.value);
-    else if (!firstError) firstError = item.reason;
+  let lastErr: unknown = null;
+  for (let idx = 0; idx < orderedCandidates.length; idx += 1) {
+    const candidate = orderedCandidates[idx];
+    try {
+      return await runForModel(candidate);
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isNonRetryableSafetyOrAuth(msg) || idx + 1 >= orderedCandidates.length) {
+        throw err;
+      }
+    }
   }
-  if (images.length === 0) {
-    throw firstError ?? new Error('OPENAI_EMPTY_IMAGE_RESPONSE');
-  }
-  return { modelUsed: selectedModel, accountStatus, images };
+  throw lastErr ?? new Error('OPENAI_IMAGE_FAILED');
 }

@@ -143,9 +143,24 @@ export function StudyGuideView({
           }),
         });
 
-        const payload = (await res.json()) as StudyRoadmap & { error?: string };
+        const payload = (await res.json()) as StudyRoadmap & {
+          error?: string;
+          errorCode?: string;
+          retryAfterSeconds?: number;
+        };
         if (!res.ok) {
-          throw new Error(payload.error || 'Estamos a fazer uma pequena pausa técnica ao preparar o roteiro. Tenta novamente em instantes.');
+          const waitHint =
+            payload.errorCode === 'quota' &&
+            typeof payload.retryAfterSeconds === 'number' &&
+            payload.retryAfterSeconds > 0 &&
+            !(payload.error || '').includes(`${payload.retryAfterSeconds}`)
+              ? ` Tenta novamente dentro de ${payload.retryAfterSeconds}s.`
+              : '';
+          throw new Error(
+            (payload.error ||
+              'Estamos a fazer uma pequena pausa técnica ao preparar o roteiro. Tenta novamente em instantes.') +
+              waitHint
+          );
         }
 
         if (cancelled) return;
